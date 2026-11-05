@@ -5,6 +5,35 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **聚合原子化与幂等（P1-1）**：分钟报表、小时桶重算与游标推进合并为单事务
+  `UpsertAggMinute`，分钟行整窗口重算覆盖写（删除累加合并），崩溃/重跑不再双计；
+  新增聚合重放幂等测试（直接重放 + 游标回拨 CatchUp 两种场景）
+- **退出路径竞态（P1-2）**：后台 worker 由 WaitGroup 跟踪，最终聚合先等在途任务退出
+- **SDK Init 并发安全（P1-3/P3-6）**：mutex 串行化，中途失败清理已建 provider/exporter；
+  新增并发 Init 测试（恰一胜者、其余 ErrAlreadyInitialized）
+- **配置兜底（P1-4）**：全部 duration 环境变量非法或 <=0 回退默认值（防 NewTicker panic）
+- **SQLite 写锁（P2-1）**：MaxOpenConns 默认 4 真正生效，DSN 增加 `_txlock=immediate`
+- **TTL 分批删除（P2-2）**：rowid IN 子查询 + LIMIT 5000 分批，批间让出写锁
+- **未匹配路由归一化（P2-5）**：事务名回退 `METHOD /unmatched`，阻断高基数 footgun
+- **查询 API 500 固定文案（P2-9）**：详情进服务端日志；408/429 进缓冲（P3-1）；
+  transport 落盘失败关闭响应体（P3-2）；超 32MB 返回 413（P3-3）；
+  transaction.Complete 并发安全（P3-7）
+
+### Changed
+
+- **分钟粒度报表新增 TTL（P2-3）**：`DOG_REPORT_TTL`（默认 90 天），小时报表长期保留
+- **仪表盘元数据查询改走报表表（P2-4）**：ListTxnNames/ListApps 不再全表扫描原始数据
+- **查询防护（P2-7/P3-10）**：查询窗口上限 7 天；limit 缺省 100、上限 1000；
+  原始指标点单次上限 5000；空结果统一返回 `[]`（P3-9）
+- **SQLite 迁移骨架（P3-11/P3-12）**：PRAGMA user_version 有序迁移，
+  v2 将 trace 查询索引升级为 (trace_id, start_us) 复合索引
+- **HTTP server 超时齐备（P3-4）**；退出路径 Shutdown 与最终聚合拆分独立预算（P3-5）；
+  Helm strategy 改为 Recreate（P2-8，匹配 RWO PVC 单副本）
+- README「设计取舍/已知边界」补全 P3-14~P3-21 记录项（ingest 幂等窗口、报表查询
+  边界语义、迟到数据边界、errors total 双计语义、成环 span、内存占用等）
+
 ### Added
 
 - **server**（`github.com/alomerry/dog`，go 1.25）：
