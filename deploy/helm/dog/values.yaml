@@ -1,0 +1,37 @@
+replicaCount: 1
+
+image:
+  repository: alomerry/dog
+  tag: ""        # 默认取 Chart appVersion
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+
+service:
+  type: ClusterIP
+  port: 8080
+
+# 原始数据（spans/事件/指标）经 PVC 持久化
+persistence:
+  enabled: true
+  storageClass: ""
+  size: 10Gi
+  mountPath: /data
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+env:
+  DOG_ADDR: ":8080"
+  DOG_DB: "/data/dog.db"
+  DOG_RAW_TTL: "168h"
+  DOG_AGG_INTERVAL: "1m"
+  DOG_TTL_INTERVAL: "1h"
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

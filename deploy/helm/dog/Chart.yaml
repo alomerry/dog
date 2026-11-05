@@ -1,0 +1,6 @@
+apiVersion: v2
+name: dog
+description: 轻量版 APM（灵感来自大众点评 CAT）：单体 server + 纯 Go SDK
+type: application
+version: 0.1.0
+appVersion: "v0.1.0"
