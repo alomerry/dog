@@ -137,9 +137,12 @@ http.ListenAndServe(":8080", middleware.HTTP(mux))
 |---|---|---|
 | `DOG_ADDR` | `:8080` | HTTP 监听（OTLP 接收与查询 API 共用单端口） |
 | `DOG_DB` | `./data/dog.db` | SQLite 文件路径（WAL） |
-| `DOG_RAW_TTL` | `168h` | 原始数据保留时长（报表长期保留） |
+| `DOG_RAW_TTL` | `168h` | 原始数据（spans/事件/指标点）保留时长 |
+| `DOG_REPORT_TTL` | `2160h` | 分钟粒度报表（txn/error_report_min）保留时长；小时报表长期保留 |
 | `DOG_TTL_INTERVAL` | `1h` | TTL 清理周期 |
 | `DOG_AGG_INTERVAL` | `1m` | 聚合轮询周期（游标驱动，崩溃重启自动补齐） |
+
+duration 类配置非法（解析失败）或 <=0 时一律回退默认值。
 
 **SDK（`sdk.Option`）**
 
@@ -169,16 +172,32 @@ helm install dog deploy/helm/dog   # Deployment + Service + PVC
 
 - **OTLP 解析**：直接使用 `go.opentelemetry.io/proto/otlp` 生成类型 +
   `google.golang.org/protobuf` 解码（protobuf/JSON 双支持），不引入 collector 全家桶。
-- **聚合**：分钟边界游标驱动，扫描完成分钟在 SQL 内 GROUP BY + 分桶，
-  读旧值合并后覆盖写，崩溃重启自动补齐；全新库默认回溯 6h（覆盖停机期缓冲补传数据）。
-- **降级缓冲**：SDK 自定义 RoundTripper —— 网络错误/5xx/429 时请求体落盘并返回合成 200，
-  重试权收归本地缓冲后台任务（避免 exporter 重试导致重复）；4xx 直接透传不缓冲。
+- **聚合**：分钟边界游标驱动，扫描完成分钟在 SQL 内 GROUP BY + 分桶；
+  分钟报表、小时桶（由该小时全部分钟行重算）与游标推进在**单个事务**内原子提交，
+  分钟行按原始数据整窗口重算覆盖写（非累加合并），同窗口重放（崩溃恢复/重跑）
+  结果幂等、不翻倍；全新库默认回溯 6h（覆盖停机期缓冲补传数据）。
+- **降级缓冲**：SDK 自定义 RoundTripper —— 网络错误/5xx/429/408 时请求体落盘并返回
+  合成 200，重试权收归本地缓冲后台任务（避免 exporter 重试导致重复）；
+  其余 4xx 直接透传不缓冲。
+- **事务名归一化**：未匹配路由（gin 未命中 FullPath / stdlib 无 Pattern）事务名
+  归一化为 `METHOD /unmatched`，避免 404 探测/扫描器的逐 path 高基数事务名
+  进入长期保留报表；stdlib 中间件在 mux 外层时统一呈现为 /unmatched，
+  需要逐路由命名建议使用 gin（Fullpath 模板）或将中间件挂到具体路由。
 - **Metric 时间语义**：SDK 侧 counter/histogram 使用 delta temporality，
   server 直接按分钟聚合，无需服务端差值累计。
 - **存储接口**：`store.IngestStore / AggStore / QueryStore / MaintenanceStore`
   按调用方拆分，SQLite 为默认实现，为将来切换外接存储预留。
-- **已知边界（v1）**：p95/p99 为耗时分布桶中点近似；单库 SQLite 适合中小流量
-  （可按需切换外接存储实现）；聚合粒度最小 1 分钟。
+- **查询防护**：查询窗口跨度上限 7 天（超限 400）；事件 limit 缺省 100、
+  上限 1000；原始指标点单次至多 5000 条；请求体超 32MB 返回 413。
+- **已知边界（v1，记录在案不做）**：
+  - p95/p99 为耗时分布桶中点近似；单库 SQLite 适合中小流量（可按需切换外接存储实现）；聚合粒度最小 1 分钟；
+  - ingest 无上报幂等去重（P3-14）：OTLP 请求重发（缓冲补传重试等合法场景）可能在原始表产生少量重复行，进而轻微抬高聚合计数；
+  - 原始表保留 AUTOINCREMENT、报表表未用 WITHOUT ROWID（P3-15）：当前规模收益有限，暂不做微优化；
+  - 报表查询窗口按秒 floor（P3-16）：from/to 未对齐分钟时，首尾分钟为部分数据行；
+  - 迟到数据边界（P3-17）：SDK 缓冲最长 3 天，补传数据若早于已推进的聚合游标（全新库仅回溯 6h），不会进入报表（原始数据仍可按 traceId 查询）；
+  - 报错大盘 total 为 span 类错误与 event 类错误相加（P3-18）：同一错误同时命中错误事务与错误事件时会计两次；
+  - trace 树 parent 成环的异常 span 不可达 roots、等效丢弃（P3-19），不做环检测；
+  - ingest 解码峰值内存约为请求体 3 倍（P3-21）：protobuf 原文 + 解码结构 + 归一化结构，32MB 上限内可控。
 
 ## 开发
 

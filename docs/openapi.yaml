@@ -6,7 +6,8 @@ info:
     - OTLP/HTTP 上报端点：POST /v1/traces、POST /v1/metrics（protobuf 或 JSON，OTLP 标准协议）
     - 查询 API：/api/v1/*（JSON）
     - 报错大盘 / Transaction 报表为分钟级预聚合（granularity=min）与小时级汇总（granularity=hour）
-    - 原始数据默认保留 7 天（DOG_RAW_TTL 可配）；聚合报表长期保留
+    - 原始数据默认保留 7 天（DOG_RAW_TTL 可配）；分钟粒度报表默认保留 90 天
+      （DOG_REPORT_TTL 可配），小时粒度报表长期保留
   version: 0.1.0
 servers:
   - url: http://127.0.0.1:8080
@@ -170,7 +171,7 @@ paths:
         - { name: app, in: query, schema: { type: string } }
         - { name: type, in: query, schema: { type: string }, description: 事件类型（Event/Error/Cache 等） }
         - { name: name, in: query, schema: { type: string } }
-        - { name: limit, in: query, schema: { type: integer, default: 100, maximum: 1000 } }
+        - { name: limit, in: query, schema: { type: integer, default: 100, maximum: 1000 }, description: 缺省/非法/<=0 回退 100，超过 1000 按 1000 截断 }
         - { $ref: '#/components/parameters/from' }
         - { $ref: '#/components/parameters/to' }
       responses:
@@ -227,6 +228,7 @@ paths:
         '200':
           description: ExportTraceServiceResponse（与请求同编码）
         '400': { description: 请求体解码失败 }
+        '413': { description: 请求体超过 32MB 上限 }
         '500': { description: 存储写入失败 }
   /v1/metrics:
     post:
@@ -244,6 +246,7 @@ paths:
         '200':
           description: ExportMetricsServiceResponse（与请求同编码）
         '400': { description: 请求体解码失败 }
+        '413': { description: 请求体超过 32MB 上限 }
         '500': { description: 存储写入失败 }
 components:
   parameters:
@@ -251,12 +254,12 @@ components:
       name: from
       in: query
       schema: { type: string }
-      description: 起始时间（RFC3339 或 Unix 秒），默认 now-1h
+      description: 起始时间（RFC3339 或 Unix 秒），默认 now-1h；窗口跨度上限 7 天
     to:
       name: to
       in: query
       schema: { type: string }
-      description: 结束时间（RFC3339 或 Unix 秒），默认 now
+      description: 结束时间（RFC3339 或 Unix 秒），默认 now；窗口跨度上限 7 天
   responses:
     BadRequest:
       description: 参数错误
