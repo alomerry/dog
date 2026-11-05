@@ -29,6 +29,17 @@ type IngestStore interface {
 	InsertMetricPoints(ctx context.Context, points []model.MetricPoint) error
 }
 
+// AggMinuteBatch 是单个分钟窗口的聚合写入批次。
+type AggMinuteBatch struct {
+	// CursorKey 聚合游标 key（写入值为 Minute）。
+	CursorKey string
+	// Minute 本次聚合的分钟窗口起点（Unix 秒，分钟对齐）。
+	Minute int64
+	// TxnMin / ErrMin 是该窗口按原始数据整窗口重算出的分钟报表行（覆盖写）。
+	TxnMin []model.TxnReportRow
+	ErrMin []model.ErrorReportRow
+}
+
 // AggStore 供聚合 worker 读写聚合数据。
 type AggStore interface {
 	// AggTxnRaw 返回 [fromUS, toUS) 窗口内按 app/type/name 分组的
@@ -36,16 +47,15 @@ type AggStore interface {
 	AggTxnRaw(ctx context.Context, fromUS, toUS int64) ([]model.TxnRawRow, error)
 	// AggErrorRaw 返回窗口内的错误分组统计（error span + error 事件）。
 	AggErrorRaw(ctx context.Context, fromUS, toUS int64) ([]model.ErrorRawRow, error)
-	// TxnReportRows 读取现有报表行（合并重算时使用）。
-	TxnReportRows(ctx context.Context, g Granularity, fromUS, toUS int64) ([]model.TxnReportRow, error)
-	// UpsertTxnReport 全量覆盖写入报表行（调用方已完成合并）。
-	UpsertTxnReport(ctx context.Context, g Granularity, rows []model.TxnReportRow) error
-	// ErrorReportRows 读取现有错误报表行。
-	ErrorReportRows(ctx context.Context, g Granularity, fromUS, toUS int64) ([]model.ErrorReportRow, error)
-	// UpsertErrorReport 全量覆盖写入错误报表行。
-	UpsertErrorReport(ctx context.Context, g Granularity, rows []model.ErrorReportRow) error
-	// Cursor 读写聚合游标（记录已聚合到的分钟起点，Unix 秒）。
+	// UpsertAggMinute 原子提交单个分钟窗口的聚合结果：
+	// 分钟报表覆盖写（excluded.* 整窗口重算，非累加合并）+
+	// 小时桶由该小时全部分钟行重算覆盖 + 游标推进，
+	// 全部在同一存储事务内提交；任一步失败整体回滚，
+	// 因此同一窗口重放（崩溃恢复/重跑）结果幂等、不会翻倍。
+	UpsertAggMinute(ctx context.Context, b AggMinuteBatch) error
+	// GetCursor 读取聚合游标（Unix 秒，分钟对齐）。
 	GetCursor(ctx context.Context, key string) (int64, bool, error)
+	// SetCursor 直接推进/回拨游标（运维回填、测试重放用）。
 	SetCursor(ctx context.Context, key string, value int64) error
 }
 
@@ -65,9 +75,12 @@ type QueryStore interface {
 
 // MaintenanceStore 供 TTL 清理等后台维护任务使用。
 type MaintenanceStore interface {
-	// DeleteRawBefore 删除早于 cutoffUS 的原始数据（spans/span_events/metrics），
-	// 返回删除行数。聚合报表不受影响（长期保留）。
+	// DeleteRawBefore 分批删除早于 cutoffUS（Unix 微秒）的原始数据
+	// （spans/span_events/metrics），返回删除行数。
 	DeleteRawBefore(ctx context.Context, cutoffUS int64) (int64, error)
+	// DeleteReportMinBefore 分批删除早于 cutoffSec（Unix 秒）的分钟粒度
+	// 报表（txn_report_min / error_report_min）；小时报表长期保留。
+	DeleteReportMinBefore(ctx context.Context, cutoffSec int64) (int64, error)
 }
 
 // Store 是 server 的完整存储接口。

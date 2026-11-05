@@ -7,8 +7,10 @@
 //  3. 分钟结果增量合并进对应小时桶（txn_report_hour / error_report_hour）
 //  4. 推进聚合游标（agg_state），崩溃重启后自动补齐未聚合分钟
 //
-// 报表长期保留；原始数据由 TTL 清理。写入采用“读旧值合并后覆盖写”，
-// 同一分钟窗口只由单 worker 处理，天然无并发冲突。
+// 分钟报表与小时桶、游标推进由 store.UpsertAggMinute 在单个存储事务内
+// 原子提交：分钟行按原始数据整窗口重算覆盖（非累加合并），同一窗口重放
+// （崩溃恢复/重跑）结果幂等。原始数据由 TTL 清理，分钟报表有独立 TTL，
+// 小时报表长期保留。
 package agg
 
 import (
@@ -99,18 +101,19 @@ func (w *Worker) tick(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
-// AggregateMinute 聚合单个分钟窗口（起始秒必须是分钟对齐）。
+// AggregateMinute 聚合单个分钟窗口（起始秒必须是分钟对齐）：
+// 在 SQL 内完成分组/分桶后，分钟报表、小时桶重算与游标推进由
+// store.UpsertAggMinute 单事务原子提交。
 func (w *Worker) AggregateMinute(ctx context.Context, minute int64) error {
-	fromUS, toUS := minute*1e6, (minute+minuteSec)*1e6
+	fromUS, toUS := minute*1_000_000, (minute+minuteSec)*1_000_000
 
-	// --- Transaction 报表（分钟） ---
 	raw, err := w.st.AggTxnRaw(ctx, fromUS, toUS)
 	if err != nil {
 		return err
 	}
-	minuteRows := make([]model.TxnReportRow, 0, len(raw))
+	txnMin := make([]model.TxnReportRow, 0, len(raw))
 	for _, r := range raw {
-		row := model.TxnReportRow{
+		txnMin = append(txnMin, model.TxnReportRow{
 			TS:         minute,
 			AppName:    r.AppName,
 			TxnType:    r.TxnType,
@@ -121,33 +124,16 @@ func (w *Worker) AggregateMinute(ctx context.Context, minute int64) error {
 			MinUS:      r.MinUS,
 			MaxUS:      r.MaxUS,
 			Buckets:    r.Buckets,
-		}
-		row.FillStats()
-		minuteRows = append(minuteRows, row)
-	}
-	if err := w.mergeWriteTxn(ctx, store.GranularityMin, minuteRows); err != nil {
-		return err
+		})
 	}
 
-	// --- 小时桶增量合并 ---
-	hour := minute - minute%3600
-	hourRows := make([]model.TxnReportRow, len(minuteRows))
-	copy(hourRows, minuteRows)
-	for i := range hourRows {
-		hourRows[i].TS = hour
-	}
-	if err := w.mergeWriteTxn(ctx, store.GranularityHour, hourRows); err != nil {
-		return err
-	}
-
-	// --- 错误大盘（分钟 + 小时） ---
 	errRaw, err := w.st.AggErrorRaw(ctx, fromUS, toUS)
 	if err != nil {
 		return err
 	}
-	errRows := make([]model.ErrorReportRow, 0, len(errRaw))
+	errMin := make([]model.ErrorReportRow, 0, len(errRaw))
 	for _, r := range errRaw {
-		errRows = append(errRows, model.ErrorReportRow{
+		errMin = append(errMin, model.ErrorReportRow{
 			TS:       minute,
 			AppName:  r.AppName,
 			Category: r.Category,
@@ -157,101 +143,13 @@ func (w *Worker) AggregateMinute(ctx context.Context, minute int64) error {
 			Sample:   r.Sample,
 		})
 	}
-	if err := w.mergeWriteError(ctx, store.GranularityMin, errRows); err != nil {
-		return err
-	}
-	for i := range errRows {
-		errRows[i].TS = hour
-	}
-	if err := w.mergeWriteError(ctx, store.GranularityHour, errRows); err != nil {
-		return err
-	}
 
-	return w.st.SetCursor(ctx, minuteCursorKey, minute)
+	return w.st.UpsertAggMinute(ctx, store.AggMinuteBatch{
+		CursorKey: minuteCursorKey,
+		Minute:    minute,
+		TxnMin:    txnMin,
+		ErrMin:    errMin,
+	})
 }
 
 func alignMinute(sec int64) int64 { return sec - sec%minuteSec }
-
-// mergeWriteTxn 将新行与库中已有行合并后覆盖写入。
-func (w *Worker) mergeWriteTxn(ctx context.Context, g store.Granularity, rows []model.TxnReportRow) error {
-	if len(rows) == 0 {
-		return nil
-	}
-	existing, err := w.st.TxnReportRows(ctx, g, rows[0].TS*1e6, (rows[0].TS+1)*1e6)
-	if err != nil {
-		return err
-	}
-	byKey := map[string]model.TxnReportRow{}
-	for _, e := range existing {
-		byKey[txnKey(e)] = e
-	}
-	for i := range rows {
-		if base, ok := byKey[txnKey(rows[i])]; ok {
-			rows[i] = mergeTxnRow(base, rows[i])
-		}
-	}
-	return w.st.UpsertTxnReport(ctx, g, rows)
-}
-
-// mergeWriteError 将错误报表新行与已有行合并后覆盖写入。
-func (w *Worker) mergeWriteError(ctx context.Context, g store.Granularity, rows []model.ErrorReportRow) error {
-	if len(rows) == 0 {
-		return nil
-	}
-	existing, err := w.st.ErrorReportRows(ctx, g, rows[0].TS*1e6, (rows[0].TS+1)*1e6)
-	if err != nil {
-		return err
-	}
-	byKey := map[string]model.ErrorReportRow{}
-	for _, e := range existing {
-		byKey[errorKey(e)] = e
-	}
-	for i := range rows {
-		if base, ok := byKey[errorKey(rows[i])]; ok {
-			rows[i].Count += base.Count
-			if rows[i].Sample == "" {
-				rows[i].Sample = base.Sample
-			}
-		}
-	}
-	return w.st.UpsertErrorReport(ctx, g, rows)
-}
-
-func txnKey(r model.TxnReportRow) string {
-	return r.TxnType + "\x00" + r.Name + "\x00" + r.AppName
-}
-
-func errorKey(r model.ErrorReportRow) string {
-	return r.Category + "\x00" + r.Type + "\x00" + r.Name + "\x00" + r.AppName
-}
-
-// mergeTxnRow 增量合并计数/耗时/分布桶。
-func mergeTxnRow(base, inc model.TxnReportRow) model.TxnReportRow {
-	out := base
-	out.Count += inc.Count
-	out.ErrorCount += inc.ErrorCount
-	out.SumUS += inc.SumUS
-	if inc.MinUS > 0 && (out.MinUS == 0 || inc.MinUS < out.MinUS) {
-		out.MinUS = inc.MinUS
-	}
-	if inc.MaxUS > out.MaxUS {
-		out.MaxUS = inc.MaxUS
-	}
-	out.Buckets = addBuckets(base.Buckets, inc.Buckets)
-	out.FillStats()
-	return out
-}
-
-func addBuckets(a, b []int64) []int64 {
-	n := model.BucketCount
-	out := make([]int64, n)
-	for i := 0; i < n; i++ {
-		if i < len(a) {
-			out[i] += a[i]
-		}
-		if i < len(b) {
-			out[i] += b[i]
-		}
-	}
-	return out
-}
