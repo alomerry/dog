@@ -4,7 +4,8 @@
 *.exe
 *.test
 *.out
-dog
+/dog
+/examples/demo/demo
 
 # Local data (SQLite, buffers)
 /data/
