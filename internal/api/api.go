@@ -61,7 +61,21 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]string{"error": msg})
 }
 
+// fail 统一处理查询侧 500：对外只回固定文案，详细错误进服务端日志，
+// 避免 SQLite/路径/schema 细节外泄（P2-9）。
+func (h *Handler) fail(w http.ResponseWriter, r *http.Request, err error) {
+	h.log.Error("query api error",
+		slog.String("path", r.URL.Path),
+		slog.String("query", r.URL.RawQuery),
+		slog.Any("err", err))
+	writeErr(w, http.StatusInternalServerError, "internal error")
+}
+
+// maxQueryRange 是查询窗口上限：无鉴权接口限制内存/扫描放大面（P2-7）。
+const maxQueryRange = 7 * 24 * time.Hour
+
 // parseRange 解析 from/to 时间参数（RFC3339 或 Unix 秒），返回 Unix 微秒。
+// 缺省 from=now-1h、to=now；窗口跨度超过 7 天返回错误。
 func parseRange(r *http.Request) (fromUS, toUS int64, err error) {
 	now := time.Now()
 	to := timeTrunc(now)
@@ -79,6 +93,9 @@ func parseRange(r *http.Request) (fromUS, toUS int64, err error) {
 	if !from.Before(to) {
 		return 0, 0, fmt.Errorf("from must be before to")
 	}
+	if to.Sub(from) > maxQueryRange {
+		return 0, 0, fmt.Errorf("time range too large (max 7d)")
+	}
 	return from.UnixMicro(), to.UnixMicro(), nil
 }
 
@@ -90,6 +107,23 @@ func parseTimeParam(v string) (time.Time, error) {
 }
 
 func timeTrunc(t time.Time) time.Time { return t.Truncate(time.Second) }
+
+// eventLimitParam 解析 limit 参数：缺省/非法/<=0 回退默认 100，
+// 上限 clamp 到 1000（与 OpenAPI maximum 对齐，P3-10）。
+func eventLimitParam(v string) int {
+	const def, max = 100, 1000
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return def
+	}
+	if n > max {
+		return max
+	}
+	return n
+}
 
 // granularityParam 读取并校验 granularity 参数（默认 min）。
 func granularityParam(w http.ResponseWriter, r *http.Request) (string, bool) {
@@ -107,7 +141,7 @@ func granularityParam(w http.ResponseWriter, r *http.Request) (string, bool) {
 func (h *Handler) listApps(w http.ResponseWriter, r *http.Request) {
 	apps, err := h.q.ListApps(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		h.fail(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"apps": apps})
@@ -133,7 +167,7 @@ func (h *Handler) txnReport(w http.ResponseWriter, r *http.Request) {
 		ToUS:        toUS,
 	})
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		h.fail(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -152,7 +186,7 @@ func (h *Handler) txnNames(w http.ResponseWriter, r *http.Request) {
 	}
 	names, err := h.q.ListTxnNames(r.Context(), app)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		h.fail(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"app": app, "names": names})
@@ -178,7 +212,7 @@ func (h *Handler) errorReport(w http.ResponseWriter, r *http.Request) {
 		ToUS:        toUS,
 	})
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		h.fail(w, r, err)
 		return
 	}
 	var total int64
@@ -222,7 +256,7 @@ func (h *Handler) trace(w http.ResponseWriter, r *http.Request) {
 	}
 	spans, err := h.q.Trace(r.Context(), traceID)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		h.fail(w, r, err)
 		return
 	}
 	if len(spans) == 0 {
@@ -230,6 +264,10 @@ func (h *Handler) trace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tree := buildTraceTree(spans)
+	// 空结果统一输出 []（与 OpenAPI array 声明一致，P3-9）。
+	if tree.orphans == nil {
+		tree.orphans = []string{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"traceId":   traceID,
 		"spanCount": len(spans),
@@ -245,6 +283,8 @@ type traceTree struct {
 
 // buildTraceTree 依据 parent 关系构造调用树；孤儿（parent 不在集合中）
 // 与根节点一并置于 roots，并在 orphans 里标注。
+// 已知边界（P3-19，记录在案不做环检测）：parent 成环的异常 span
+// 彼此挂接、不可达 roots，等效于被丢弃展示。
 func buildTraceTree(spans []model.Span) traceTree {
 	nodes := make([]*traceNode, len(spans))
 	byID := map[string]*traceNode{}
@@ -299,22 +339,16 @@ func (h *Handler) listEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	limit := 100
-	if v := q.Get("limit"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			limit = n
-		}
-	}
 	events, err := h.q.ListEvents(r.Context(), model.EventQuery{
 		App:    q.Get("app"),
 		Type:   q.Get("type"),
 		Name:   q.Get("name"),
 		FromUS: fromUS,
 		ToUS:   toUS,
-		Limit:  limit,
+		Limit:  eventLimitParam(q.Get("limit")),
 	})
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		h.fail(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"events": events})
@@ -335,14 +369,14 @@ func (h *Handler) metrics(w http.ResponseWriter, r *http.Request) {
 	mq := model.MetricQuery{App: app, Name: name, FromUS: fromUS, ToUS: toUS}
 	rollup, err := h.q.MetricRollup(r.Context(), mq)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		h.fail(w, r, err)
 		return
 	}
 	resp := map[string]any{"rollup": rollup}
 	if strings.EqualFold(q.Get("raw"), "true") {
 		points, err := h.q.ListMetrics(r.Context(), mq)
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
+			h.fail(w, r, err)
 			return
 		}
 		resp["points"] = points

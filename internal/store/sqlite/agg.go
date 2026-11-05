@@ -157,24 +157,8 @@ func reportTable(g store.Granularity, kind string) (string, error) {
 	}
 }
 
-// TxnReportRows 读取 [fromUS,toUS)（Unix 微秒）窗口内的报表行。
-func (s *sqliteStore) TxnReportRows(ctx context.Context, g store.Granularity, fromUS, toUS int64) ([]model.TxnReportRow, error) {
-	table, err := reportTable(g, "txn")
-	if err != nil {
-		return nil, err
-	}
-	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
-SELECT ts, app_name, txn_type, name, count, error_count, sum_us, min_us, max_us, buckets
-FROM %s WHERE ts >= ? AND ts < ?`, table), fromUS/1e6, toUS/1e6)
-	if err != nil {
-		return nil, fmt.Errorf("sqlite: read txn report: %w", err)
-	}
-	defer rows.Close()
-	return scanTxnReportRows(rows)
-}
-
 func scanTxnReportRows(rows *sql.Rows) ([]model.TxnReportRow, error) {
-	var out []model.TxnReportRow
+	out := make([]model.TxnReportRow, 0)
 	for rows.Next() {
 		var r model.TxnReportRow
 		var bucketsJSON string
@@ -190,26 +174,76 @@ func scanTxnReportRows(rows *sql.Rows) ([]model.TxnReportRow, error) {
 	return out, rows.Err()
 }
 
-// UpsertTxnReport 覆盖写报表行（ts 为 Unix 秒）。
-func (s *sqliteStore) UpsertTxnReport(ctx context.Context, g store.Granularity, rows []model.TxnReportRow) error {
-	table, err := reportTable(g, "txn")
-	if err != nil {
-		return err
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("sqlite: begin: %w", err)
-	}
-	defer tx.Rollback()
-	stmt, err := tx.PrepareContext(ctx, fmt.Sprintf(`
+// 报表表 upsert 语句：ON CONFLICT 全字段取 excluded.*（覆盖写而非累加），
+// 配合"整窗口重算"保证同一分钟重放幂等。
+const upsertTxnSQL = `
 INSERT INTO %s (ts, app_name, txn_type, name, count, error_count, sum_us, min_us, max_us, buckets)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(ts, app_name, txn_type, name) DO UPDATE SET
 	count = excluded.count, error_count = excluded.error_count,
 	sum_us = excluded.sum_us, min_us = excluded.min_us, max_us = excluded.max_us,
-	buckets = excluded.buckets`, table))
+	buckets = excluded.buckets`
+
+const upsertErrorSQL = `
+INSERT INTO %s (ts, app_name, category, type, name, count, sample)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(ts, app_name, category, type, name) DO UPDATE SET
+	count = excluded.count, sample = excluded.sample`
+
+// UpsertAggMinute 原子提交单个分钟窗口的聚合结果：
+//  1. 分钟报表覆盖写（txn/error）；
+//  2. 小时桶由该小时全部分钟行在同一事务内重算后覆盖写；
+//  3. 聚合游标推进到 minute。
+//
+// 全部语句在同一事务提交，任一步失败整体回滚；同窗口重放结果幂等。
+// 时间单位约定：minute/hour/游标为 Unix 秒；报表行内 sum_us/min_us/max_us
+// 为微秒（原始表单位），ts 列为秒。
+func (s *sqliteStore) UpsertAggMinute(ctx context.Context, b store.AggMinuteBatch) error {
+	hour := b.Minute - b.Minute%3600
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("sqlite: prepare upsert txn report: %w", err)
+		return fmt.Errorf("sqlite: begin agg minute: %w", err)
+	}
+	defer tx.Rollback()
+
+	if len(b.TxnMin) > 0 {
+		if err := upsertTxnRows(ctx, tx, "txn_report_min", b.TxnMin); err != nil {
+			return err
+		}
+		hourRows, err := recomputeTxnHour(ctx, tx, hour)
+		if err != nil {
+			return err
+		}
+		if err := upsertTxnRows(ctx, tx, "txn_report_hour", hourRows); err != nil {
+			return err
+		}
+	}
+	if len(b.ErrMin) > 0 {
+		if err := upsertErrorRows(ctx, tx, "error_report_min", b.ErrMin); err != nil {
+			return err
+		}
+		hourRows, err := recomputeErrorHour(ctx, tx, hour)
+		if err != nil {
+			return err
+		}
+		if err := upsertErrorRows(ctx, tx, "error_report_hour", hourRows); err != nil {
+			return err
+		}
+	}
+	// 游标与报表同事务：崩溃回滚后重放幂等（P1-1）。
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO agg_state (key, value) VALUES (?, ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		b.CursorKey, strconv.FormatInt(b.Minute, 10)); err != nil {
+		return fmt.Errorf("sqlite: set agg cursor: %w", err)
+	}
+	return tx.Commit()
+}
+
+func upsertTxnRows(ctx context.Context, tx *sql.Tx, table string, rows []model.TxnReportRow) error {
+	stmt, err := tx.PrepareContext(ctx, fmt.Sprintf(upsertTxnSQL, table))
+	if err != nil {
+		return fmt.Errorf("sqlite: prepare upsert %s: %w", table, err)
 	}
 	defer stmt.Close()
 	for _, r := range rows {
@@ -219,62 +253,116 @@ ON CONFLICT(ts, app_name, txn_type, name) DO UPDATE SET
 		}
 		if _, err := stmt.ExecContext(ctx, r.TS, r.AppName, r.TxnType, r.Name,
 			r.Count, r.ErrorCount, r.SumUS, r.MinUS, r.MaxUS, string(bucketsJSON)); err != nil {
-			return fmt.Errorf("sqlite: upsert txn report: %w", err)
+			return fmt.Errorf("sqlite: upsert %s: %w", table, err)
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
-// ErrorReportRows 读取 [fromUS,toUS) 窗口内的错误报表行。
-func (s *sqliteStore) ErrorReportRows(ctx context.Context, g store.Granularity, fromUS, toUS int64) ([]model.ErrorReportRow, error) {
-	table, err := reportTable(g, "error")
+func upsertErrorRows(ctx context.Context, tx *sql.Tx, table string, rows []model.ErrorReportRow) error {
+	stmt, err := tx.PrepareContext(ctx, fmt.Sprintf(upsertErrorSQL, table))
 	if err != nil {
-		return nil, err
-	}
-	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
-SELECT ts, app_name, category, type, name, count, sample
-FROM %s WHERE ts >= ? AND ts < ?`, table), fromUS/1e6, toUS/1e6)
-	if err != nil {
-		return nil, fmt.Errorf("sqlite: read error report: %w", err)
-	}
-	defer rows.Close()
-	var out []model.ErrorReportRow
-	for rows.Next() {
-		var r model.ErrorReportRow
-		if err := rows.Scan(&r.TS, &r.AppName, &r.Category, &r.Type, &r.Name, &r.Count, &r.Sample); err != nil {
-			return nil, fmt.Errorf("sqlite: scan error report: %w", err)
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
-}
-
-// UpsertErrorReport 覆盖写错误报表行。
-func (s *sqliteStore) UpsertErrorReport(ctx context.Context, g store.Granularity, rows []model.ErrorReportRow) error {
-	table, err := reportTable(g, "error")
-	if err != nil {
-		return err
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("sqlite: begin: %w", err)
-	}
-	defer tx.Rollback()
-	stmt, err := tx.PrepareContext(ctx, fmt.Sprintf(`
-INSERT INTO %s (ts, app_name, category, type, name, count, sample)
-VALUES (?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(ts, app_name, category, type, name) DO UPDATE SET
-	count = excluded.count, sample = excluded.sample`, table))
-	if err != nil {
-		return fmt.Errorf("sqlite: prepare upsert error report: %w", err)
+		return fmt.Errorf("sqlite: prepare upsert %s: %w", table, err)
 	}
 	defer stmt.Close()
 	for _, r := range rows {
 		if _, err := stmt.ExecContext(ctx, r.TS, r.AppName, r.Category, r.Type, r.Name, r.Count, r.Sample); err != nil {
-			return fmt.Errorf("sqlite: upsert error report: %w", err)
+			return fmt.Errorf("sqlite: upsert %s: %w", table, err)
 		}
 	}
-	return tx.Commit()
+	return nil
+}
+
+// recomputeTxnHour 读取该小时全部分钟行（含本事务刚写入的行），
+// 合并重算出小时桶行（TS 统一为 hour）。替换旧"增量合并"语义，
+// 保证重放不翻倍。
+func recomputeTxnHour(ctx context.Context, tx *sql.Tx, hour int64) ([]model.TxnReportRow, error) {
+	rows, err := tx.QueryContext(ctx, `
+SELECT ts, app_name, txn_type, name, count, error_count, sum_us, min_us, max_us, buckets
+FROM txn_report_min WHERE ts >= ? AND ts < ? ORDER BY ts ASC`, hour, hour+3600)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: read txn hour source: %w", err)
+	}
+	defer rows.Close()
+	minuteRows, err := scanTxnReportRows(rows)
+	if err != nil {
+		return nil, err
+	}
+	byKey := map[string]*model.TxnReportRow{}
+	out := make([]model.TxnReportRow, 0, len(minuteRows))
+	for i := range minuteRows {
+		m := minuteRows[i]
+		key := m.AppName + "\x00" + m.TxnType + "\x00" + m.Name
+		if base, ok := byKey[key]; ok {
+			base.Count += m.Count
+			base.ErrorCount += m.ErrorCount
+			base.SumUS += m.SumUS
+			if m.MinUS > 0 && (base.MinUS == 0 || m.MinUS < base.MinUS) {
+				base.MinUS = m.MinUS
+			}
+			if m.MaxUS > base.MaxUS {
+				base.MaxUS = m.MaxUS
+			}
+			base.Buckets = addBuckets(base.Buckets, m.Buckets)
+			continue
+		}
+		m.TS = hour
+		cp := m
+		byKey[key] = &cp
+		out = append(out, cp)
+	}
+	return out, nil
+}
+
+// recomputeErrorHour 同 recomputeTxnHour，sample 取该小时分钟行中
+// 首个非空值（按分钟升序，确定性）。
+func recomputeErrorHour(ctx context.Context, tx *sql.Tx, hour int64) ([]model.ErrorReportRow, error) {
+	rows, err := tx.QueryContext(ctx, `
+SELECT ts, app_name, category, type, name, count, sample
+FROM error_report_min WHERE ts >= ? AND ts < ? ORDER BY ts ASC`, hour, hour+3600)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: read error hour source: %w", err)
+	}
+	defer rows.Close()
+	byKey := map[string]*model.ErrorReportRow{}
+	out := make([]model.ErrorReportRow, 0)
+	for rows.Next() {
+		var m model.ErrorReportRow
+		if err := rows.Scan(&m.TS, &m.AppName, &m.Category, &m.Type, &m.Name, &m.Count, &m.Sample); err != nil {
+			return nil, fmt.Errorf("sqlite: scan error hour source: %w", err)
+		}
+		key := m.AppName + "\x00" + m.Category + "\x00" + m.Type + "\x00" + m.Name
+		if base, ok := byKey[key]; ok {
+			base.Count += m.Count
+			if base.Sample == "" {
+				base.Sample = m.Sample
+			}
+			continue
+		}
+		m.TS = hour
+		cp := m
+		byKey[key] = &cp
+		out = append(out, cp)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// addBuckets 按下标累加耗时分布桶（长度以 model.BucketCount 为准）。
+func addBuckets(a, b []int64) []int64 {
+	n := model.BucketCount
+	out := make([]int64, n)
+	for i := 0; i < n; i++ {
+		if i < len(a) {
+			out[i] += a[i]
+		}
+		if i < len(b) {
+			out[i] += b[i]
+		}
+	}
+	return out
 }
 
 // GetCursor 读取聚合游标。
@@ -294,7 +382,8 @@ func (s *sqliteStore) GetCursor(ctx context.Context, key string) (int64, bool, e
 	return out, true, nil
 }
 
-// SetCursor 写入聚合游标。
+// SetCursor 直接写入聚合游标（运维回填/测试重放；正常聚合路径由
+// UpsertAggMinute 在事务内推进）。
 func (s *sqliteStore) SetCursor(ctx context.Context, key string, value int64) error {
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO agg_state (key, value) VALUES (?, ?)

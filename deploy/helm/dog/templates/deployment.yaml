@@ -6,6 +6,9 @@ metadata:
     {{- include "dog.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
+  # RWO PVC 单副本：滚动更新会卡在挂载，用 Recreate（P2-8）。
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       {{- include "dog.selectorLabels" . | nindent 6 }}

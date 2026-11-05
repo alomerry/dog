@@ -262,7 +262,7 @@ func TestTTLCleanup(t *testing.T) {
 		t.Fatalf("insert: %v", err)
 	}
 
-	ttl := agg.NewTTLWorker(st, 7*24*time.Hour, nil)
+	ttl := agg.NewTTLWorker(st, 7*24*time.Hour, 90*24*time.Hour, nil)
 	if err := ttl.RunOnce(context.Background()); err != nil {
 		t.Fatalf("ttl: %v", err)
 	}

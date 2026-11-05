@@ -10,6 +10,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/alomerry/dog/docs"
@@ -41,12 +42,15 @@ type Server struct {
 	http *http.Server
 }
 
-// NewServer 创建 HTTP server。
+// NewServer 创建 HTTP server（超时齐备，防慢连接占满）。
 func NewServer(h http.Handler, addr string) *Server {
 	return &Server{http: &http.Server{
 		Addr:              addr,
 		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}}
 }
 
@@ -60,28 +64,41 @@ func (s *Server) Shutdown(ctx context.Context) error { return s.http.Shutdown(ct
 type Workers struct {
 	agg *agg.Worker
 	ttl *agg.TTLWorker
+	wg  sync.WaitGroup
 }
 
 // NewWorkers 创建后台任务组。
 func NewWorkers(st store.Store, cfg config.Config, log *slog.Logger) *Workers {
 	return &Workers{
 		agg: agg.New(st, log),
-		ttl: agg.NewTTLWorker(st, cfg.RawTTL, log),
+		ttl: agg.NewTTLWorker(st, cfg.RawTTL, cfg.ReportTTL, log),
 	}
 }
 
 // Start 启动全部后台任务（ctx 取消即全部退出）。
+// goroutine 由 WaitGroup 跟踪：退出路径必须先等在途聚合写完
+// 再做最终聚合，避免对同一分钟窗口并发双写（P1-2）。
 func (w *Workers) Start(ctx context.Context, cfg config.Config, log *slog.Logger) {
-	go w.agg.Run(ctx, cfg.AggInterval)
-	go w.ttl.Run(ctx, cfg.TTLInterval)
+	w.wg.Add(2)
+	go func() {
+		defer w.wg.Done()
+		w.agg.Run(ctx, cfg.AggInterval)
+	}()
+	go func() {
+		defer w.wg.Done()
+		w.ttl.Run(ctx, cfg.TTLInterval)
+	}()
 	log.Info("background workers started",
 		slog.Duration("aggInterval", cfg.AggInterval),
 		slog.Duration("ttlInterval", cfg.TTLInterval),
-		slog.Duration("rawTTL", cfg.RawTTL))
+		slog.Duration("rawTTL", cfg.RawTTL),
+		slog.Duration("reportTTL", cfg.ReportTTL))
 }
 
-// StopFinal 退出前尽量把已完成分钟聚齐（最终一次 catch-up）。
+// StopFinal 等待全部后台任务退出后，再做最终一次 catch-up，
+// 尽量把已完成分钟聚齐（与在途聚合串行，无双写）。
 func (w *Workers) StopFinal(ctx context.Context) {
+	w.wg.Wait()
 	w.agg.CatchUp(ctx)
 }
 

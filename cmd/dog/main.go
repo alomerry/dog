@@ -48,14 +48,16 @@ func main() {
 		os.Exit(1)
 	}
 
-	// 优雅退出：停接收 → 最终聚合 → 停后台任务 → 关存储。
-	shCtx, shCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer shCancel()
-	if err := srv.Shutdown(shCtx); err != nil {
+	// 优雅退出：HTTP 停接收与最终聚合使用独立超时预算，互不挤占（P3-5）。
+	httpCtx, httpCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer httpCancel()
+	if err := srv.Shutdown(httpCtx); err != nil {
 		log.Warn("http shutdown", slog.Any("err", err))
 	}
-	cancel()
-	workers.StopFinal(shCtx)
+	cancel() // 停后台 worker 循环
+	aggCtx, aggCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer aggCancel()
+	workers.StopFinal(aggCtx) // 内部先等在途聚合退出（WaitGroup），再做最终聚合
 	if err := st.Close(); err != nil {
 		log.Warn("close store", slog.Any("err", err))
 	}

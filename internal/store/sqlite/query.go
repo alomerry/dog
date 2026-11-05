@@ -9,17 +9,21 @@ import (
 	"github.com/alomerry/dog/internal/store"
 )
 
-// ListApps 返回出现过的应用名（spans 与 metrics 的并集）。
+// ListApps 返回出现过的应用名。
+// 数据源取小时报表（长期保留、行数比原始表小两个数量级）+ metrics，
+// 避免仪表盘每次加载全量扫描原始表（P2-4）。
 func (s *sqliteStore) ListApps(ctx context.Context) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT DISTINCT app_name FROM spans
+SELECT DISTINCT app_name FROM txn_report_hour
+UNION
+SELECT DISTINCT app_name FROM error_report_hour
 UNION
 SELECT DISTINCT app_name FROM metrics`)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: list apps: %w", err)
 	}
 	defer rows.Close()
-	var out []string
+	out := make([]string, 0)
 	for rows.Next() {
 		var app string
 		if err := rows.Scan(&app); err != nil {
@@ -31,15 +35,17 @@ SELECT DISTINCT app_name FROM metrics`)
 }
 
 // ListTxnNames 返回 app 下出现过的 (type, name) 组合（仅填充 Type/Name/App）。
+// 数据源取小时报表：与 Transaction 报表同源（standalone 事件行已被聚合排除），
+// 且行数小、长期保留，避免全表扫描原始 spans（P2-4）。
 func (s *sqliteStore) ListTxnNames(ctx context.Context, app string) ([]model.TxnReportRow, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT DISTINCT app_name, txn_type, name FROM spans WHERE app_name = ?
+SELECT DISTINCT app_name, txn_type, name FROM txn_report_hour WHERE app_name = ?
 ORDER BY txn_type, name`, app)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: list txn names: %w", err)
 	}
 	defer rows.Close()
-	var out []model.TxnReportRow
+	out := make([]model.TxnReportRow, 0)
 	for rows.Next() {
 		var r model.TxnReportRow
 		if err := rows.Scan(&r.AppName, &r.TxnType, &r.Name); err != nil {
@@ -97,7 +103,7 @@ FROM %s WHERE %s ORDER BY ts, app_name, category, type, name`, table, where), ar
 		return nil, fmt.Errorf("sqlite: query error report: %w", err)
 	}
 	defer rows.Close()
-	var out []model.ErrorReportRow
+	out := make([]model.ErrorReportRow, 0)
 	for rows.Next() {
 		var r model.ErrorReportRow
 		if err := rows.Scan(&r.TS, &r.AppName, &r.Category, &r.Type, &r.Name, &r.Count, &r.Sample); err != nil {
@@ -108,7 +114,8 @@ FROM %s WHERE %s ORDER BY ts, app_name, category, type, name`, table, where), ar
 	return out, rows.Err()
 }
 
-// reportFilter 组装报表查询条件（ts 为 Unix 秒；q 内时间为 Unix 微秒）。
+// reportFilter 组装报表查询条件。报表表 ts 列单位为 Unix 秒，
+// 查询入参为 Unix 微秒，此处做一次换算（floor 到秒）。
 // typeCol 区分两张报表的 type 列名：txn_report 为 txn_type，error_report 为 type。
 func reportFilter(tsCol string, q model.ReportQuery, typeCol string) (string, []any) {
 	where := tsCol + " >= ? AND " + tsCol + " < ?"
@@ -138,7 +145,7 @@ FROM spans WHERE trace_id = ? ORDER BY start_us ASC`, traceID)
 		return nil, fmt.Errorf("sqlite: trace query: %w", err)
 	}
 	defer rows.Close()
-	var out []model.Span
+	out := make([]model.Span, 0)
 	spanIndex := map[string]int{} // span_id -> 下标
 	for rows.Next() {
 		var sp model.Span
@@ -166,7 +173,7 @@ FROM spans WHERE trace_id = ? ORDER BY start_us ASC`, traceID)
 	return out, nil
 }
 
-// listSpanEvents 查询 trace 的全部事件（按时间升序）。
+// listSpanEvents 查询 trace 的全部事件（按时间升序，ts_us 微秒）。
 func (s *sqliteStore) listSpanEvents(ctx context.Context, traceID string) ([]model.SpanEvent, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT trace_id, span_id, app_name, ts_us, name, event_type, attrs
@@ -175,7 +182,7 @@ FROM span_events WHERE trace_id = ? ORDER BY ts_us ASC`, traceID)
 		return nil, fmt.Errorf("sqlite: trace events query: %w", err)
 	}
 	defer rows.Close()
-	var out []model.SpanEvent
+	out := make([]model.SpanEvent, 0)
 	for rows.Next() {
 		var ev model.SpanEvent
 		if err := rows.Scan(&ev.TraceID, &ev.SpanID, &ev.AppName, &ev.TSUS, &ev.Name, &ev.EventType, &ev.Attrs); err != nil {
@@ -186,7 +193,8 @@ FROM span_events WHERE trace_id = ? ORDER BY ts_us ASC`, traceID)
 	return out, rows.Err()
 }
 
-// ListEvents 按条件查询事件（LogEvent / LogError）。
+// ListEvents 按条件查询事件（LogEvent / LogError），按时间倒序返回
+// 至多 Limit 条（非空结果保证，空结果返回空切片）。
 func (s *sqliteStore) ListEvents(ctx context.Context, q model.EventQuery) ([]model.SpanEvent, error) {
 	where := "ts_us >= ? AND ts_us < ?"
 	args := []any{q.FromUS, q.ToUS}
@@ -213,7 +221,7 @@ FROM span_events WHERE %s ORDER BY ts_us DESC LIMIT %d`, where, limit), args...)
 		return nil, fmt.Errorf("sqlite: list events: %w", err)
 	}
 	defer rows.Close()
-	var out []model.SpanEvent
+	out := make([]model.SpanEvent, 0)
 	for rows.Next() {
 		var ev model.SpanEvent
 		if err := rows.Scan(&ev.TraceID, &ev.SpanID, &ev.AppName, &ev.TSUS, &ev.Name, &ev.EventType, &ev.Attrs); err != nil {
@@ -224,12 +232,15 @@ FROM span_events WHERE %s ORDER BY ts_us DESC LIMIT %d`, where, limit), args...)
 	return out, rows.Err()
 }
 
-// ListMetrics 返回原始 metric 数据点（按时间升序）。
+// metricPointsLimit 是原始指标点单次返回上限（防无鉴权内存放大，P2-7）。
+const metricPointsLimit = 5000
+
+// ListMetrics 返回原始 metric 数据点（按时间升序，至多 5000 条）。
 func (s *sqliteStore) ListMetrics(ctx context.Context, q model.MetricQuery) ([]model.MetricPoint, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
 SELECT app_name, name, kind, ts_us, value, count, sum, min, max, attrs
 FROM metrics WHERE app_name = ? AND name = ? AND ts_us >= ? AND ts_us < ?
-ORDER BY ts_us ASC`, q.App, q.Name, q.FromUS, q.ToUS)
+ORDER BY ts_us ASC LIMIT %d`, metricPointsLimit), q.App, q.Name, q.FromUS, q.ToUS)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: list metrics: %w", err)
 	}
@@ -238,7 +249,7 @@ ORDER BY ts_us ASC`, q.App, q.Name, q.FromUS, q.ToUS)
 }
 
 func scanMetricPoints(rows *sql.Rows) ([]model.MetricPoint, error) {
-	var out []model.MetricPoint
+	out := make([]model.MetricPoint, 0)
 	for rows.Next() {
 		var p model.MetricPoint
 		var value, sum, min, max sql.NullFloat64
@@ -274,7 +285,7 @@ GROUP BY minute ORDER BY minute ASC`, q.App, q.Name, q.App, q.Name, q.FromUS, q.
 		return nil, fmt.Errorf("sqlite: metric rollup: %w", err)
 	}
 	defer rows.Close()
-	var out []model.MetricRollupRow
+	out := make([]model.MetricRollupRow, 0)
 	for rows.Next() {
 		var r model.MetricRollupRow
 		var min, max sql.NullFloat64
