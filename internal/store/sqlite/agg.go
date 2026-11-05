@@ -288,10 +288,13 @@ FROM txn_report_min WHERE ts >= ? AND ts < ? ORDER BY ts ASC`, hour, hour+3600)
 	if err != nil {
 		return nil, err
 	}
+	// 注意：base 必须指向 minuteRows 底层元素——若追加值拷贝到 out，
+	// 后续同 key 累加只写 map 指针本体，out 内元素不更新，
+	// 跨分钟数据会静默丢失（R1 回归修复）。
 	byKey := map[string]*model.TxnReportRow{}
-	out := make([]model.TxnReportRow, 0, len(minuteRows))
+	order := make([]string, 0, len(minuteRows))
 	for i := range minuteRows {
-		m := minuteRows[i]
+		m := &minuteRows[i]
 		key := m.AppName + "\x00" + m.TxnType + "\x00" + m.Name
 		if base, ok := byKey[key]; ok {
 			base.Count += m.Count
@@ -307,9 +310,13 @@ FROM txn_report_min WHERE ts >= ? AND ts < ? ORDER BY ts ASC`, hour, hour+3600)
 			continue
 		}
 		m.TS = hour
-		cp := m
-		byKey[key] = &cp
-		out = append(out, cp)
+		byKey[key] = m
+		order = append(order, key)
+	}
+	// 按首次出现顺序重建输出（确定性）。
+	out := make([]model.TxnReportRow, 0, len(order))
+	for _, k := range order {
+		out = append(out, *byKey[k])
 	}
 	return out, nil
 }
@@ -324,13 +331,22 @@ FROM error_report_min WHERE ts >= ? AND ts < ? ORDER BY ts ASC`, hour, hour+3600
 		return nil, fmt.Errorf("sqlite: read error hour source: %w", err)
 	}
 	defer rows.Close()
-	byKey := map[string]*model.ErrorReportRow{}
-	out := make([]model.ErrorReportRow, 0)
+	// 先收集分钟行，再以指针累加（同 recomputeTxnHour 的 R1 修复）。
+	minuteRows := make([]model.ErrorReportRow, 0)
 	for rows.Next() {
 		var m model.ErrorReportRow
 		if err := rows.Scan(&m.TS, &m.AppName, &m.Category, &m.Type, &m.Name, &m.Count, &m.Sample); err != nil {
 			return nil, fmt.Errorf("sqlite: scan error hour source: %w", err)
 		}
+		minuteRows = append(minuteRows, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	byKey := map[string]*model.ErrorReportRow{}
+	order := make([]string, 0, len(minuteRows))
+	for i := range minuteRows {
+		m := &minuteRows[i]
 		key := m.AppName + "\x00" + m.Category + "\x00" + m.Type + "\x00" + m.Name
 		if base, ok := byKey[key]; ok {
 			base.Count += m.Count
@@ -340,12 +356,13 @@ FROM error_report_min WHERE ts >= ? AND ts < ? ORDER BY ts ASC`, hour, hour+3600
 			continue
 		}
 		m.TS = hour
-		cp := m
-		byKey[key] = &cp
-		out = append(out, cp)
+		byKey[key] = m
+		order = append(order, key)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+	// 按首次出现顺序重建输出（确定性）。
+	out := make([]model.ErrorReportRow, 0, len(order))
+	for _, k := range order {
+		out = append(out, *byKey[k])
 	}
 	return out, nil
 }

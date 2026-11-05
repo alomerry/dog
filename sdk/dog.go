@@ -78,7 +78,8 @@ var ErrAlreadyInitialized = errors.New("dog: already initialized")
 // Init 初始化全局 SDK：创建 TracerProvider / MeterProvider、OTLP/HTTP exporter
 // 与本地文件缓冲。未调用 Init 时所有门面 API 均为安全 no-op。
 // 并发安全：全程持锁，后到者返回 ErrAlreadyInitialized；
-// 中途失败时清理已创建的 provider/exporter，不留泄漏组件（P3-6）。
+// metric 阶段中途失败时回收已建的 TracerProvider（内含 trace exporter），
+// 更早阶段失败无长生命周期组件可泄漏（P3-6）。
 func Init(opts ...Option) error {
 	initMu.Lock()
 	defer initMu.Unlock()
@@ -141,11 +142,22 @@ func Init(opts ...Option) error {
 		sdktrace.WithBatcher(traceExp),
 	)
 
+	// metric 阶段失败时回收已建的 TracerProvider（内含 trace exporter），
+	// 防止半初始化组件泄漏（P3-6）。更早阶段（resource 构建与 trace
+	// exporter 创建）失败时无长生命周期组件可回收；flush goroutine
+	// 在 global.Store 之后才启动，错误路径无需停启。
+	cleanup := func(err error) error {
+		cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer ccancel()
+		_ = tp.Shutdown(cctx)
+		return err
+	}
+
 	// metrics 采用 delta 时间语义：每次上报只含增量，
 	// server 端可直接按分钟聚合，无需在服务端累计差值。
 	metricOpts, err := metricEndpointOptions(cfg)
 	if err != nil {
-		return err
+		return cleanup(err)
 	}
 	metricOpts = append(metricOpts,
 		otlpmetrichttp.WithHTTPClient(bufferedClient),
@@ -153,7 +165,7 @@ func Init(opts ...Option) error {
 	)
 	metricExp, err := otlpmetrichttp.New(context.Background(), metricOpts...)
 	if err != nil {
-		return fmt.Errorf("dog: create metric exporter: %w", err)
+		return cleanup(fmt.Errorf("dog: create metric exporter: %w", err))
 	}
 	mp := sdkmetric.NewMeterProvider(
 		sdkmetric.WithResource(res),

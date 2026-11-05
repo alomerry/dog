@@ -127,3 +127,119 @@ func TestAggregateMinuteIdempotent(t *testing.T) {
 		t.Fatalf("cursor-rewind replay changed error rows:\nfirst=%+v\nsecond=%+v", err1, err3)
 	}
 }
+
+// TestHourBucketCrossMinute 验证小时桶跨分钟合并（R1 回归配套测试）：
+// 同小时两个分钟窗口各写入同 key 数据，小时桶必须聚合全部分钟行
+// （修复前值拷贝缺陷只保留首个分钟行的数据）。
+func TestHourBucketCrossMinute(t *testing.T) {
+	s, err := sqlite.Open(sqlite.Options{DBPath: filepath.Join(t.TempDir(), "dog.db")})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+
+	now := time.Now().Unix()
+	m1 := alignMinute(now) - 7*60 // 两个窗口均已完成
+	m2 := m1 + 60
+	spanAt := func(id, traceID string, m int64, durationUS int64, status int32) model.Span {
+		return model.Span{
+			TraceID: traceID, SpanID: id, AppName: "app-a", Name: "GET /x", TxnType: "URL",
+			Status: status, StatusMsg: map[int32]string{2: "timeout"}[status],
+			StartUS: m * 1_000_000, EndUS: m*1_000_000 + durationUS, DurationUS: durationUS,
+		}
+	}
+	spans := []model.Span{
+		spanAt("s1", "t1", m1, 100_000, 0), // 100ms OK
+		spanAt("s2", "t2", m1, 150_000, 2), // 150ms ERROR
+		spanAt("s3", "t3", m2, 200_000, 0), // 200ms OK
+		spanAt("s4", "t4", m2, 250_000, 2), // 250ms ERROR
+	}
+	if err := s.InsertSpans(ctx, spans); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	w := New(s, nil)
+	w.InitialLookback = 15 * time.Minute // 覆盖 m1/m2，避免全量 6h 空扫
+	w.CatchUp(ctx)
+
+	hour := m1 - m1%3600
+	// 分钟粒度：每个分钟窗口各自 count=2 error=1。
+	minRows, err := s.TxnReport(ctx, model.ReportQuery{
+		Granularity: "min", App: "app-a", Type: "URL", Name: "GET /x",
+		FromUS: m1 * 1_000_000, ToUS: (m2 + 60) * 1_000_000,
+	})
+	if err != nil {
+		t.Fatalf("txn min report: %v", err)
+	}
+	if len(minRows) != 2 {
+		t.Fatalf("min rows = %d, want 2", len(minRows))
+	}
+	if minRows[0].TS != m1 || minRows[0].Count != 2 || minRows[0].ErrorCount != 1 {
+		t.Errorf("m1 row = %+v, want count=2 error=1", minRows[0])
+	}
+	if minRows[1].TS != m2 || minRows[1].Count != 2 || minRows[1].ErrorCount != 1 {
+		t.Errorf("m2 row = %+v, want count=2 error=1", minRows[1])
+	}
+
+	// 小时粒度：跨分钟全量合并。
+	hourRows, err := s.TxnReport(ctx, model.ReportQuery{
+		Granularity: "hour", App: "app-a", Type: "URL", Name: "GET /x",
+		FromUS: int64(hour) * 1_000_000, ToUS: int64(hour+3600) * 1_000_000,
+	})
+	if err != nil {
+		t.Fatalf("txn hour report: %v", err)
+	}
+	if len(hourRows) != 1 {
+		t.Fatalf("hour rows = %d, want 1", len(hourRows))
+	}
+	h := hourRows[0]
+	if h.TS != hour || h.Count != 4 || h.ErrorCount != 2 {
+		t.Fatalf("hour row = %+v, want TS=%d count=4 error=2", h, hour)
+	}
+	if h.SumUS != 700_000 || h.MinUS != 100_000 || h.MaxUS != 250_000 {
+		t.Errorf("hour row stats = sum %d min %d max %d, want 700000/100000/250000",
+			h.SumUS, h.MinUS, h.MaxUS)
+	}
+	var total int64
+	for _, c := range h.Buckets {
+		total += c
+	}
+	if total != 4 {
+		t.Errorf("hour buckets total = %d, want 4 (%v)", total, h.Buckets)
+	}
+	if h.Buckets[3] != 2 || h.Buckets[4] != 2 {
+		// 100/150ms 落 [100,200) 桶；200/250ms 落 [200,500) 桶。
+		t.Errorf("hour buckets[3]=%d [4]=%d, want 2/2 (%v)", h.Buckets[3], h.Buckets[4], h.Buckets)
+	}
+
+	// 错误大盘小时桶：两条 error span（跨分钟）合并为 count=2。
+	errRows, err := s.ErrorReport(ctx, model.ReportQuery{
+		Granularity: "hour", App: "app-a",
+		FromUS: int64(hour) * 1_000_000, ToUS: int64(hour+3600) * 1_000_000,
+	})
+	if err != nil {
+		t.Fatalf("error hour report: %v", err)
+	}
+	if len(errRows) != 1 || errRows[0].Count != 2 || errRows[0].Sample != "timeout" {
+		t.Fatalf("error hour rows = %+v, want single row count=2 sample=timeout", errRows)
+	}
+
+	// 跨分钟重放幂等：重算两个分钟窗口后小时桶不变。
+	if err := w.AggregateMinute(ctx, m1); err != nil {
+		t.Fatalf("replay m1: %v", err)
+	}
+	if err := w.AggregateMinute(ctx, m2); err != nil {
+		t.Fatalf("replay m2: %v", err)
+	}
+	hourRows2, err := s.TxnReport(ctx, model.ReportQuery{
+		Granularity: "hour", App: "app-a", Type: "URL", Name: "GET /x",
+		FromUS: int64(hour) * 1_000_000, ToUS: int64(hour+3600) * 1_000_000,
+	})
+	if err != nil {
+		t.Fatalf("txn hour report after replay: %v", err)
+	}
+	if !reflect.DeepEqual(hourRows, hourRows2) {
+		t.Fatalf("replay changed hour rows: first=%+v second=%+v", hourRows, hourRows2)
+	}
+}
