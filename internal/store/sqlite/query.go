@@ -56,7 +56,7 @@ func (s *sqliteStore) TxnReport(ctx context.Context, q model.ReportQuery) ([]mod
 	if g == "" {
 		g = store.GranularityMin
 	}
-	table, err := txnReportTable(g)
+	table, err := reportTable(g, "txn")
 	if err != nil {
 		return nil, err
 	}
@@ -84,7 +84,7 @@ func (s *sqliteStore) ErrorReport(ctx context.Context, q model.ReportQuery) ([]m
 	if g == "" {
 		g = store.GranularityMin
 	}
-	table, err := errorReportTable(g)
+	table, err := reportTable(g, "error")
 	if err != nil {
 		return nil, err
 	}

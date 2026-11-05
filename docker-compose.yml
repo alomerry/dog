@@ -4,12 +4,10 @@ services:
     image: dog:latest
     ports:
       - "8080:8080"
-    environment:
-      DOG_ADDR: ":8080"
-      DOG_DB: "/data/dog.db"
-      DOG_RAW_TTL: "168h"
-      DOG_AGG_INTERVAL: "1m"
-      DOG_TTL_INTERVAL: "1h"
+    # 所有配置均有默认值（见 internal/config），需要覆盖时在此添加，例如：
+    # environment:
+    #   DOG_RAW_TTL: "72h"
+    #   DOG_ADDR: ":9090"
     volumes:
       - dog-data:/data
     restart: unless-stopped
