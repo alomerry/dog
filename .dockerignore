@@ -1,0 +1,9 @@
+.dev/
+data/
+*.db
+*.log
+.git
+.idea/
+.vscode/
+deploy/
+docker-compose.yml
