@@ -85,5 +85,7 @@ func txnName(r *http.Request) string {
 	if r.Pattern != "" {
 		return r.Method + " " + r.Pattern
 	}
-	return r.Method + " " + r.URL.Path
+	// 未匹配路由归一化：避免 404 探测/扫描器的逐 path 高基数事务名
+	// 进入长期保留的报表（P2-5）。
+	return r.Method + " /unmatched"
 }

@@ -3,6 +3,7 @@ package dog_test
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -157,4 +158,47 @@ func hasEvent(events []*tracepb.Span_Event, name string) bool {
 		}
 	}
 	return false
+}
+
+// TestConcurrentInit 并发 Init：恰有一个胜者，其余返回
+// ErrAlreadyInitialized；胜者可正常 Shutdown，无组件泄漏（P1-3）。
+func TestConcurrentInit(t *testing.T) {
+	c := otlptest.New()
+	t.Cleanup(c.Srv.Close)
+
+	const n = 8
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			errs[i] = sdk.Init(
+				sdk.WithAppName("race-app"),
+				sdk.WithEndpoint(c.Srv.URL),
+				sdk.WithBufferDir(t.TempDir()),
+				sdk.WithReportInterval(50*time.Millisecond),
+			)
+		}(i)
+	}
+	wg.Wait()
+
+	winners, losers := 0, 0
+	for _, err := range errs {
+		switch {
+		case err == nil:
+			winners++
+		case errors.Is(err, sdk.ErrAlreadyInitialized):
+			losers++
+		default:
+			t.Fatalf("unexpected init error: %v", err)
+		}
+	}
+	if winners != 1 || losers != n-1 {
+		t.Fatalf("winners=%d losers=%d, want 1/%d", winners, losers, n-1)
+	}
+	// 胜者可完整 Shutdown：验证全局状态一致、provider 可释放。
+	if err := sdk.Shutdown(context.Background()); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
 }

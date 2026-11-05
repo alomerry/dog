@@ -2,6 +2,7 @@ package dog
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -48,7 +49,7 @@ type transaction struct {
 	start     time.Time
 	duration  time.Duration
 	hasDur    bool
-	completed bool
+	completed atomic.Bool // 并发 Complete 安全（P3-7）
 }
 
 func (t *transaction) AddData(key, value string) {
@@ -79,10 +80,12 @@ func (t *transaction) SetDuration(d time.Duration) {
 }
 
 func (t *transaction) Complete() {
-	if t == nil || t.span == nil || t.completed {
+	if t == nil || t.span == nil {
 		return
 	}
-	t.completed = true
+	if !t.completed.CompareAndSwap(false, true) {
+		return
+	}
 	if t.hasDur {
 		t.span.End(trace.WithTimestamp(t.start.Add(t.duration)))
 		return
