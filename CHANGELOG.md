@@ -11,8 +11,9 @@
   `UpsertAggMinute`，分钟行整窗口重算覆盖写（删除累加合并），崩溃/重跑不再双计；
   新增聚合重放幂等测试（直接重放 + 游标回拨 CatchUp 两种场景）
 - **退出路径竞态（P1-2）**：后台 worker 由 WaitGroup 跟踪，最终聚合先等在途任务退出
-- **SDK Init 并发安全（P1-3/P3-6）**：mutex 串行化，中途失败清理已建 provider/exporter；
-  新增并发 Init 测试（恰一胜者、其余 ErrAlreadyInitialized）
+- **SDK Init 并发安全（P1-3/P3-6）**：mutex 串行化，metric 阶段中途失败回收
+  已建 TracerProvider（内含 trace exporter）；新增并发 Init 测试（恰一胜者、
+  其余 ErrAlreadyInitialized）
 - **配置兜底（P1-4）**：全部 duration 环境变量非法或 <=0 回退默认值（防 NewTicker panic）
 - **SQLite 写锁（P2-1）**：MaxOpenConns 默认 4 真正生效，DSN 增加 `_txlock=immediate`
 - **TTL 分批删除（P2-2）**：rowid IN 子查询 + LIMIT 5000 分批，批间让出写锁
