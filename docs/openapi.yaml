@@ -1,0 +1,360 @@
+openapi: 3.0.3
+info:
+  title: dog APM API
+  description: |
+    轻量版 APM（灵感来自大众点评 CAT）查询 API。
+    - OTLP/HTTP 上报端点：POST /v1/traces、POST /v1/metrics（protobuf 或 JSON，OTLP 标准协议）
+    - 查询 API：/api/v1/*（JSON）
+    - 报错大盘 / Transaction 报表为分钟级预聚合（granularity=min）与小时级汇总（granularity=hour）
+    - 原始数据默认保留 7 天（DOG_RAW_TTL 可配）；聚合报表长期保留
+  version: 0.1.0
+servers:
+  - url: http://127.0.0.1:8080
+tags:
+  - name: query
+    description: 查询 API
+  - name: otlp
+    description: OTLP/HTTP 上报端点
+  - name: meta
+    description: 元信息
+paths:
+  /healthz:
+    get:
+      tags: [meta]
+      summary: 健康检查
+      responses:
+        '200':
+          description: 服务健康
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+  /openapi.yaml:
+    get:
+      tags: [meta]
+      summary: 获取本文档原文
+      responses:
+        '200':
+          description: OpenAPI YAML
+          content:
+            application/yaml:
+              schema: { type: string }
+  /api/v1/apps:
+    get:
+      tags: [query]
+      summary: 应用列表
+      responses:
+        '200':
+          description: 已上报过数据的应用
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  apps:
+                    type: array
+                    items: { type: string }
+              example:
+                apps: [demo-web, order-service]
+  /api/v1/transactions:
+    get:
+      tags: [query]
+      summary: Transaction 报表（分钟 + 小时双粒度）
+      description: |
+        按 app/type/name 聚合的事务统计。count/errorCount/avg/min/max/sum
+        与耗时分布（line 分布）p95/p99。聚合为分钟级预合并 + 小时汇总。
+      parameters:
+        - { name: app, in: query, schema: { type: string }, description: 应用名过滤 }
+        - { name: type, in: query, schema: { type: string }, description: 事务类型过滤（URL/RPC/Cache 等） }
+        - { name: name, in: query, schema: { type: string }, description: 事务名过滤 }
+        - { name: granularity, in: query, schema: { type: string, enum: [min, hour], default: min } }
+        - { $ref: '#/components/parameters/from' }
+        - { $ref: '#/components/parameters/to' }
+      responses:
+        '200':
+          description: 报表行
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  granularity: { type: string }
+                  from: { type: integer, format: int64, description: Unix 秒 }
+                  to: { type: integer, format: int64, description: Unix 秒 }
+                  rows:
+                    type: array
+                    items: { $ref: '#/components/schemas/TxnReportRow' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+  /api/v1/transactions/names:
+    get:
+      tags: [query]
+      summary: app 下的 type/name 组合
+      parameters:
+        - { name: app, in: query, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: 组合列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  app: { type: string }
+                  names:
+                    type: array
+                    items: { $ref: '#/components/schemas/TxnReportRow' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+  /api/v1/errors:
+    get:
+      tags: [query]
+      summary: 报错大盘
+      description: |
+        错误统计，category=span 为错误事务（status=ERROR 的 span），
+        category=event 为独立/事务内错误事件（SDK LogError）。
+      parameters:
+        - { name: app, in: query, schema: { type: string } }
+        - { name: type, in: query, schema: { type: string } }
+        - { name: name, in: query, schema: { type: string } }
+        - { name: granularity, in: query, schema: { type: string, enum: [min, hour], default: min } }
+        - { $ref: '#/components/parameters/from' }
+        - { $ref: '#/components/parameters/to' }
+      responses:
+        '200':
+          description: 错误报表行与总数
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  granularity: { type: string }
+                  from: { type: integer, format: int64 }
+                  to: { type: integer, format: int64 }
+                  total: { type: integer, description: 窗口内错误总数 }
+                  rows:
+                    type: array
+                    items: { $ref: '#/components/schemas/ErrorReportRow' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+  /api/v1/traces/{traceId}:
+    get:
+      tags: [query]
+      summary: trace 瀑布流 / LogView 调用树
+      description: 按 traceId 返回 span 树（含每 span 耗时、状态与事件），按开始时间排序。
+      parameters:
+        - { name: traceId, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: 调用树
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  traceId: { type: string }
+                  spanCount: { type: integer }
+                  roots:
+                    type: array
+                    items: { $ref: '#/components/schemas/TraceNode' }
+                  orphans:
+                    type: array
+                    items: { type: string }
+                    description: parent 不在树内的 spanId
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/events:
+    get:
+      tags: [query]
+      summary: Event 查询
+      description: 查询 LogEvent / LogError 产生的事件（span event）。
+      parameters:
+        - { name: app, in: query, schema: { type: string } }
+        - { name: type, in: query, schema: { type: string }, description: 事件类型（Event/Error/Cache 等） }
+        - { name: name, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, default: 100, maximum: 1000 } }
+        - { $ref: '#/components/parameters/from' }
+        - { $ref: '#/components/parameters/to' }
+      responses:
+        '200':
+          description: 事件列表（按时间倒序）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  events:
+                    type: array
+                    items: { $ref: '#/components/schemas/SpanEvent' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+  /api/v1/metrics:
+    get:
+      tags: [query]
+      summary: Metric 查询
+      description: 返回指标按分钟聚合（count/sum/avg/min/max），raw=true 时附带原始点。
+      parameters:
+        - { name: app, in: query, required: true, schema: { type: string } }
+        - { name: name, in: query, required: true, schema: { type: string } }
+        - { name: raw, in: query, schema: { type: boolean, default: false } }
+        - { $ref: '#/components/parameters/from' }
+        - { $ref: '#/components/parameters/to' }
+      responses:
+        '200':
+          description: rollup 行（及可选原始点）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  rollup:
+                    type: array
+                    items: { $ref: '#/components/schemas/MetricRollupRow' }
+                  points:
+                    type: array
+                    items: { $ref: '#/components/schemas/MetricPoint' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+  /v1/traces:
+    post:
+      tags: [otlp]
+      summary: OTLP/HTTP trace 上报
+      description: OTLP 标准 Export Trace 端点，接受 protobuf（application/x-protobuf）与 JSON（application/json）。
+      requestBody:
+        required: true
+        content:
+          application/x-protobuf:
+            schema: { type: string, format: binary }
+          application/json:
+            schema: { type: object }
+      responses:
+        '200':
+          description: ExportTraceServiceResponse（与请求同编码）
+        '400': { description: 请求体解码失败 }
+        '500': { description: 存储写入失败 }
+  /v1/metrics:
+    post:
+      tags: [otlp]
+      summary: OTLP/HTTP metrics 上报
+      description: OTLP 标准 Export Metrics 端点，编码要求同 /v1/traces。
+      requestBody:
+        required: true
+        content:
+          application/x-protobuf:
+            schema: { type: string, format: binary }
+          application/json:
+            schema: { type: object }
+      responses:
+        '200':
+          description: ExportMetricsServiceResponse（与请求同编码）
+        '400': { description: 请求体解码失败 }
+        '500': { description: 存储写入失败 }
+components:
+  parameters:
+    from:
+      name: from
+      in: query
+      schema: { type: string }
+      description: 起始时间（RFC3339 或 Unix 秒），默认 now-1h
+    to:
+      name: to
+      in: query
+      schema: { type: string }
+      description: 结束时间（RFC3339 或 Unix 秒），默认 now
+  responses:
+    BadRequest:
+      description: 参数错误
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error: { type: string }
+    NotFound:
+      description: 资源不存在
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error: { type: string }
+  schemas:
+    TxnReportRow:
+      type: object
+      properties:
+        ts: { type: integer, format: int64, description: 分钟/小时桶起始 Unix 秒 }
+        app: { type: string }
+        type: { type: string }
+        name: { type: string }
+        count: { type: integer, format: int64 }
+        errorCount: { type: integer, format: int64 }
+        sumUs: { type: integer, format: int64 }
+        minUs: { type: integer, format: int64 }
+        maxUs: { type: integer, format: int64 }
+        avgMs: { type: number, format: double }
+        p95Ms: { type: number, format: double, description: 95 线（耗时分布桶中点近似） }
+        p99Ms: { type: number, format: double, description: 99 线（耗时分布桶中点近似） }
+    ErrorReportRow:
+      type: object
+      properties:
+        ts: { type: integer, format: int64 }
+        app: { type: string }
+        category: { type: string, enum: [span, event] }
+        type: { type: string }
+        name: { type: string }
+        count: { type: integer, format: int64 }
+        sample: { type: string, description: 代表性错误信息 }
+    TraceNode:
+      type: object
+      properties:
+        spanId: { type: string }
+        parentSpanId: { type: string }
+        app: { type: string }
+        env: { type: string }
+        host: { type: string }
+        type: { type: string, description: 事务类型（URL/RPC/Cache 等） }
+        name: { type: string }
+        kind: { type: integer, description: OTel span kind }
+        status: { type: integer, description: 0 UNSET / 1 OK / 2 ERROR }
+        statusMsg: { type: string }
+        startTime: { type: string, format: date-time }
+        startUs: { type: integer, format: int64 }
+        durationUs: { type: integer, format: int64 }
+        attrs: { type: string, description: JSON object 原文 }
+        events:
+          type: array
+          items: { $ref: '#/components/schemas/SpanEvent' }
+        children:
+          type: array
+          items: { $ref: '#/components/schemas/TraceNode' }
+    SpanEvent:
+      type: object
+      properties:
+        traceId: { type: string }
+        spanId: { type: string }
+        app: { type: string }
+        tsUs: { type: integer, format: int64 }
+        name: { type: string }
+        type: { type: string, description: 事件类型（Event/Error 等） }
+        attrs: { type: string }
+    MetricRollupRow:
+      type: object
+      properties:
+        ts: { type: integer, format: int64, description: 分钟桶起始 Unix 秒 }
+        app: { type: string }
+        name: { type: string }
+        kind: { type: string, enum: [gauge, sum, histogram] }
+        count: { type: number }
+        sum: { type: number }
+        avg: { type: number }
+        min: { type: number }
+        max: { type: number }
+    MetricPoint:
+      type: object
+      properties:
+        app: { type: string }
+        name: { type: string }
+        kind: { type: string, enum: [gauge, sum, histogram] }
+        tsUs: { type: integer, format: int64 }
+        value: { type: number }
+        count: { type: integer, format: int64 }
+        sum: { type: number }
+        min: { type: number }
+        max: { type: number }
+        attrs: { type: string }
