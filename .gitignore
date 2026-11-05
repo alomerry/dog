@@ -1,0 +1,14 @@
+# Build artifacts
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+
+# Local data (SQLite, buffers)
+/data/
+
+# IDE
+.idea/
+.vscode/
+.DS_Store
