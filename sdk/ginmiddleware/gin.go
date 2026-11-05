@@ -57,5 +57,6 @@ func txnName(c *gin.Context) string {
 	if p := c.FullPath(); p != "" {
 		return c.Request.Method + " " + p
 	}
-	return c.Request.Method + " " + c.Request.URL.Path
+	// 未匹配路由归一化：避免 404 探测/扫描器的逐 path 高基数事务名（P2-5）。
+	return c.Request.Method + " /unmatched"
 }

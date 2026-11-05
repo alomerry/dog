@@ -71,28 +71,29 @@ func TestHTTPMiddleware(t *testing.T) {
 
 	_ = sdk.Shutdown(context.Background())
 
-	ok := c.FindSpan("GET /api/ok")
-	if ok == nil {
-		t.Fatal("ok span missing")
+	// 三个路由都未使用 ServeMux 内层 Pattern（中间件在 mux 外层），
+	// 事务名应统一归一化为 GET /unmatched（P2-5），状态码区分各自语义。
+	unmatched := 0
+	errorStatus, okStatus := 0, 0
+	for _, sp := range c.Spans() {
+		if sp.Name != "GET /unmatched" || sp.TxnType != "URL" {
+			continue
+		}
+		unmatched++
+		if sp.Status == 2 {
+			errorStatus++
+		} else {
+			okStatus++
+		}
 	}
-	if ok.TxnType != "URL" {
-		t.Errorf("ok txn type = %q", ok.TxnType)
+	if unmatched != 3 {
+		t.Errorf("unmatched spans = %d, want 3", unmatched)
 	}
-
-	fail := c.FindSpan("GET /api/fail")
-	if fail == nil {
-		t.Fatal("fail span missing")
+	if errorStatus != 2 || okStatus != 1 {
+		t.Errorf("status split = (%d error, %d ok), want (2 error, 1 ok)", errorStatus, okStatus)
 	}
-	if fail.Status != 2 {
-		t.Errorf("fail status = %d, want 2", fail.Status)
-	}
-
-	panicSpan := c.FindSpan("GET /api/panic")
-	if panicSpan == nil {
-		t.Fatal("panic span missing")
-	}
-	if panicSpan.Status != 2 {
-		t.Errorf("panic status = %d, want 2", panicSpan.Status)
+	if c.FindSpan("db-query") == nil {
+		t.Error("nested child transaction missing")
 	}
 }
 
@@ -119,7 +120,7 @@ func TestHTTPMiddlewareTraceparentPropagation(t *testing.T) {
 	resp.Body.Close()
 
 	_ = sdk.Shutdown(context.Background())
-	s := c.FindSpan("GET /propagate")
+	s := c.FindSpan("GET /unmatched")
 	if s == nil {
 		t.Fatal("span missing")
 	}

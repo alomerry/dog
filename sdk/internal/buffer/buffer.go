@@ -93,14 +93,14 @@ func (b *Buffer) Save(data []byte) error {
 	if err := os.WriteFile(filepath.Join(b.dir, name), data, 0o644); err != nil {
 		return fmt.Errorf("buffer: write %s: %w", name, err)
 	}
-	// 每次落盘后顺手执行上限清理，保证磁盘占用有界。
-	b.enforceCapsLocked()
+	// 容量/天数上限由后台 Run 周期清理，Save 热路径不做目录扫描（P2-6）。
 	return nil
 }
 
-// Flush 尝试将缓冲文件按旧到新补传到 url。
-// 仅当服务端返回 2xx 时删除文件；网络错误或 5xx 保留待下次补传；
-// 4xx 视为数据本身不可恢复（错误端点/格式），也删除以避免永久积压。
+// Flush 尝试将缓冲文件按旧到新补传到 url（文件名含 UnixNano，按名排序
+// 即时间序）。仅当服务端返回 2xx 时删除文件；网络错误或 5xx/429/408
+// 保留待下次补传；其余 4xx 视为数据本身不可恢复（错误端点/格式），
+// 删除以避免永久积压。
 func (b *Buffer) Flush(ctx context.Context, url string, client *http.Client) error {
 	b.mu.Lock()
 	files, err := b.listLocked()
@@ -154,8 +154,10 @@ func flushOne(ctx context.Context, client *http.Client, url, path string) error 
 			return err
 		}
 		return nil
-	case resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests:
-		// 4xx（除 429）为不可恢复错误（错误端点/格式），删除避免永久积压。
+	case resp.StatusCode >= 400 && resp.StatusCode < 500 &&
+		resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusRequestTimeout:
+		// 4xx（除 429/408——限流与请求超时可重试）为不可恢复错误
+		//（错误端点/格式），删除避免永久积压（P3-1）。
 		_ = os.Remove(path)
 		return fmt.Errorf("buffer: unrecoverable status %d", resp.StatusCode)
 	default:
@@ -202,7 +204,9 @@ func (b *Buffer) enforceCapsLocked() {
 	}
 }
 
-// listLocked 返回按修改时间升序排列的缓冲文件名列表。
+// listLocked 返回按文件名升序排列的缓冲文件名列表。
+// 文件名形如 dog-<unixnano>-<rand>.pb，名称序即创建时间序，
+// 排序无需 stat（P2-6：消除比较器内的 os.Stat 风暴）。
 func (b *Buffer) listLocked() ([]string, error) {
 	entries, err := os.ReadDir(b.dir)
 	if err != nil {
@@ -215,19 +219,8 @@ func (b *Buffer) listLocked() ([]string, error) {
 		}
 		files = append(files, e.Name())
 	}
-	sort.Slice(files, func(i, j int) bool {
-		fi, erri := entriesInfo(b.dir, files[i])
-		fj, errj := entriesInfo(b.dir, files[j])
-		if erri != nil || errj != nil {
-			return files[i] < files[j]
-		}
-		return fi.ModTime().Before(fj.ModTime())
-	})
+	sort.Strings(files)
 	return files, nil
-}
-
-func entriesInfo(dir, name string) (os.FileInfo, error) {
-	return os.Stat(filepath.Join(dir, name))
 }
 
 // Run 启动周期补传 goroutine，直到 ctx 取消。返回时等待退出。

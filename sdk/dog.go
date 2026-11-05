@@ -18,6 +18,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -65,14 +66,22 @@ type client struct {
 	flushDone   chan struct{}
 }
 
-var global atomic.Pointer[client]
+var (
+	global atomic.Pointer[client]
+	// initMu 串行化 Init：check-then-act 原子化（P1-3）。
+	initMu sync.Mutex
+)
 
 // ErrAlreadyInitialized 表示重复调用 Init。
 var ErrAlreadyInitialized = errors.New("dog: already initialized")
 
 // Init 初始化全局 SDK：创建 TracerProvider / MeterProvider、OTLP/HTTP exporter
 // 与本地文件缓冲。未调用 Init 时所有门面 API 均为安全 no-op。
+// 并发安全：全程持锁，后到者返回 ErrAlreadyInitialized；
+// 中途失败时清理已创建的 provider/exporter，不留泄漏组件（P3-6）。
 func Init(opts ...Option) error {
+	initMu.Lock()
+	defer initMu.Unlock()
 	if global.Load() != nil {
 		return ErrAlreadyInitialized
 	}
