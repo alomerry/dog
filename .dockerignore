@@ -1,5 +1,7 @@
 .dev/
 data/
+dog
+examples/
 *.db
 *.log
 .git

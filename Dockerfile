@@ -2,16 +2,13 @@
 FROM golang:1.25-alpine AS build
 WORKDIR /src
 
-# 先拷贝 go.mod/go.sum 利用层缓存
+# 根 module 只含 server（cmd/dog 不 import sdk/examples，二者为独立 module）
 COPY go.mod go.sum ./
-COPY sdk/go.mod sdk/go.sum sdk/
 RUN go mod download
 
 COPY cmd/ cmd/
 COPY internal/ internal/
 COPY docs/ docs/
-COPY sdk/ sdk/
-COPY examples/ examples/
 
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/dog ./cmd/dog
 

@@ -3,6 +3,7 @@
 package otlptest
 
 import (
+	"encoding/hex"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -114,17 +115,14 @@ func (c *Collector) Spans() []*SpanMeta {
 			for _, ss := range rs.ScopeSpans {
 				for _, s := range ss.Spans {
 					out = append(out, &SpanMeta{
-						TraceID:      hexEncode(s.GetTraceId()),
-						SpanID:       hexEncode(s.GetSpanId()),
-						ParentSpanID: hexEncode(s.GetParentSpanId()),
+						TraceID:      hex.EncodeToString(s.GetTraceId()),
+						SpanID:       hex.EncodeToString(s.GetSpanId()),
+						ParentSpanID: hex.EncodeToString(s.GetParentSpanId()),
 						Name:         s.GetName(),
 						App:          app,
 						Status:       int(s.GetStatus().GetCode()),
 						TxnType:      attrValue(s.GetAttributes(), "dog.transaction.type"),
-						Attrs:        s.GetAttributes(),
 						Events:       s.GetEvents(),
-						TraceIDBytes: s.GetTraceId(),
-						SpanIDBytes:  s.GetSpanId(),
 					})
 				}
 			}
@@ -138,9 +136,7 @@ type SpanMeta struct {
 	TraceID, SpanID, ParentSpanID string
 	Name, App, TxnType            string
 	Status                        int
-	Attrs                         []*commonpb.KeyValue
 	Events                        []*tracepb.Span_Event
-	TraceIDBytes, SpanIDBytes     []byte
 }
 
 // FindSpan 按名称查找 span。
@@ -176,16 +172,6 @@ func mustMarshal(m proto.Message) []byte {
 		panic(err)
 	}
 	return b
-}
-
-func hexEncode(b []byte) string {
-	const hexDigits = "0123456789abcdef"
-	out := make([]byte, len(b)*2)
-	for i, v := range b {
-		out[i*2] = hexDigits[v>>4]
-		out[i*2+1] = hexDigits[v&0x0f]
-	}
-	return string(out)
 }
 
 func attrValue(kvs []*commonpb.KeyValue, key string) string {

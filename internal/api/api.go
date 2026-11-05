@@ -12,10 +12,12 @@
 package api
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -84,13 +86,23 @@ func parseTimeParam(v string) (time.Time, error) {
 	if sec, err := strconv.ParseInt(v, 10, 64); err == nil {
 		return time.Unix(sec, 0), nil
 	}
-	if ms, err := strconv.ParseFloat(v, 64); err == nil {
-		return time.UnixMilli(int64(ms * 1000)), nil
-	}
 	return time.Parse(time.RFC3339, v)
 }
 
 func timeTrunc(t time.Time) time.Time { return t.Truncate(time.Second) }
+
+// granularityParam 读取并校验 granularity 参数（默认 min）。
+func granularityParam(w http.ResponseWriter, r *http.Request) (string, bool) {
+	g := r.URL.Query().Get("granularity")
+	if g == "" {
+		g = "min"
+	}
+	if g != "min" && g != "hour" {
+		writeErr(w, http.StatusBadRequest, "granularity must be min or hour")
+		return "", false
+	}
+	return g, true
+}
 
 func (h *Handler) listApps(w http.ResponseWriter, r *http.Request) {
 	apps, err := h.q.ListApps(r.Context())
@@ -108,12 +120,8 @@ func (h *Handler) txnReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	g := q.Get("granularity")
-	if g == "" {
-		g = "min"
-	}
-	if g != "min" && g != "hour" {
-		writeErr(w, http.StatusBadRequest, "granularity must be min or hour")
+	g, ok := granularityParam(w, r)
+	if !ok {
 		return
 	}
 	rows, err := h.q.TxnReport(r.Context(), model.ReportQuery{
@@ -157,12 +165,8 @@ func (h *Handler) errorReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	g := q.Get("granularity")
-	if g == "" {
-		g = "min"
-	}
-	if g != "min" && g != "hour" {
-		writeErr(w, http.StatusBadRequest, "granularity must be min or hour")
+	g, ok := granularityParam(w, r)
+	if !ok {
 		return
 	}
 	rows, err := h.q.ErrorReport(r.Context(), model.ReportQuery{
@@ -282,13 +286,9 @@ func buildTraceTree(spans []model.Span) traceTree {
 }
 
 func sortNodes(nodes []*traceNode) {
+	slices.SortFunc(nodes, func(a, b *traceNode) int { return cmp.Compare(a.StartUS, b.StartUS) })
 	for _, n := range nodes {
 		sortNodes(n.Children)
-	}
-	for i := 1; i < len(nodes); i++ {
-		for j := i; j > 0 && nodes[j].StartUS < nodes[j-1].StartUS; j-- {
-			nodes[j], nodes[j-1] = nodes[j-1], nodes[j]
-		}
 	}
 }
 

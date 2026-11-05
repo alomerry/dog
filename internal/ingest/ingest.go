@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"mime"
 	"net/http"
 
 	metriccolpb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
@@ -61,43 +62,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 }
 
 func isJSON(r *http.Request) bool {
-	ct := r.Header.Get("Content-Type")
-	return containsMediaType(ct, "application/json")
-}
-
-func containsMediaType(header, target string) bool {
-	cts := splitHeader(header)
-	for _, ct := range cts {
-		if ct == target {
-			return true
-		}
-	}
-	return false
-}
-
-func splitHeader(header string) []string {
-	var out []string
-	start := 0
-	for i := 0; i < len(header); i++ {
-		if header[i] == ';' || header[i] == ',' {
-			out = append(out, trimSpace(header[start:i]))
-			start = i + 1
-		}
-	}
-	if start < len(header) {
-		out = append(out, trimSpace(header[start:]))
-	}
-	return out
-}
-
-func trimSpace(s string) string {
-	for len(s) > 0 && (s[0] == ' ' || s[0] == '\t') {
-		s = s[1:]
-	}
-	for len(s) > 0 && (s[len(s)-1] == ' ' || s[len(s)-1] == '\t') {
-		s = s[:len(s)-1]
-	}
-	return s
+	mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	return err == nil && mt == "application/json"
 }
 
 func (h *Handler) handleTraces(w http.ResponseWriter, r *http.Request) {
@@ -176,9 +142,9 @@ func tracesToSpans(req *tracecolpb.ExportTraceServiceRequest) []model.Span {
 			for _, s := range ss.GetSpans() {
 				attrs := attrsToJSON(s.GetAttributes())
 				sp := model.Span{
-					TraceID:      hexEncode(s.GetTraceId()),
-					SpanID:       hexEncode(s.GetSpanId()),
-					ParentSpanID: hexEncode(s.GetParentSpanId()),
+					TraceID:      hex.EncodeToString(s.GetTraceId()),
+					SpanID:       hex.EncodeToString(s.GetSpanId()),
+					ParentSpanID: hex.EncodeToString(s.GetParentSpanId()),
 					AppName:      app,
 					Env:          env,
 					Host:         host,
@@ -345,8 +311,4 @@ func attrsToJSON(kvs []*commonpb.KeyValue) string {
 
 func nanoToUS(n uint64) int64 {
 	return int64(n / 1000)
-}
-
-func hexEncode(b []byte) string {
-	return hex.EncodeToString(b)
 }

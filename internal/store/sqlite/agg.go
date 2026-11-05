@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/alomerry/dog/internal/model"
@@ -144,24 +145,13 @@ func truncate(s string, n int) string {
 	return s[:n]
 }
 
-// txnReportTable 返回粒度对应的报表表名。
-func txnReportTable(g store.Granularity) (string, error) {
+// reportTable 返回粒度对应的报表表名（kind: "txn" | "error"）。
+func reportTable(g store.Granularity, kind string) (string, error) {
 	switch g {
 	case store.GranularityMin:
-		return "txn_report_min", nil
+		return kind + "_report_min", nil
 	case store.GranularityHour:
-		return "txn_report_hour", nil
-	default:
-		return "", fmt.Errorf("sqlite: unknown granularity %q", g)
-	}
-}
-
-func errorReportTable(g store.Granularity) (string, error) {
-	switch g {
-	case store.GranularityMin:
-		return "error_report_min", nil
-	case store.GranularityHour:
-		return "error_report_hour", nil
+		return kind + "_report_hour", nil
 	default:
 		return "", fmt.Errorf("sqlite: unknown granularity %q", g)
 	}
@@ -169,7 +159,7 @@ func errorReportTable(g store.Granularity) (string, error) {
 
 // TxnReportRows 读取 [fromUS,toUS)（Unix 微秒）窗口内的报表行。
 func (s *sqliteStore) TxnReportRows(ctx context.Context, g store.Granularity, fromUS, toUS int64) ([]model.TxnReportRow, error) {
-	table, err := txnReportTable(g)
+	table, err := reportTable(g, "txn")
 	if err != nil {
 		return nil, err
 	}
@@ -202,7 +192,7 @@ func scanTxnReportRows(rows *sql.Rows) ([]model.TxnReportRow, error) {
 
 // UpsertTxnReport 覆盖写报表行（ts 为 Unix 秒）。
 func (s *sqliteStore) UpsertTxnReport(ctx context.Context, g store.Granularity, rows []model.TxnReportRow) error {
-	table, err := txnReportTable(g)
+	table, err := reportTable(g, "txn")
 	if err != nil {
 		return err
 	}
@@ -237,7 +227,7 @@ ON CONFLICT(ts, app_name, txn_type, name) DO UPDATE SET
 
 // ErrorReportRows 读取 [fromUS,toUS) 窗口内的错误报表行。
 func (s *sqliteStore) ErrorReportRows(ctx context.Context, g store.Granularity, fromUS, toUS int64) ([]model.ErrorReportRow, error) {
-	table, err := errorReportTable(g)
+	table, err := reportTable(g, "error")
 	if err != nil {
 		return nil, err
 	}
@@ -261,7 +251,7 @@ FROM %s WHERE ts >= ? AND ts < ?`, table), fromUS/1e6, toUS/1e6)
 
 // UpsertErrorReport 覆盖写错误报表行。
 func (s *sqliteStore) UpsertErrorReport(ctx context.Context, g store.Granularity, rows []model.ErrorReportRow) error {
-	table, err := errorReportTable(g)
+	table, err := reportTable(g, "error")
 	if err != nil {
 		return err
 	}
@@ -297,8 +287,8 @@ func (s *sqliteStore) GetCursor(ctx context.Context, key string) (int64, bool, e
 	if err != nil {
 		return 0, false, fmt.Errorf("sqlite: get cursor: %w", err)
 	}
-	var out int64
-	if _, err := fmt.Sscanf(v, "%d", &out); err != nil {
+	out, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
 		return 0, false, fmt.Errorf("sqlite: parse cursor %q: %w", v, err)
 	}
 	return out, true, nil
@@ -308,7 +298,7 @@ func (s *sqliteStore) GetCursor(ctx context.Context, key string) (int64, bool, e
 func (s *sqliteStore) SetCursor(ctx context.Context, key string, value int64) error {
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO agg_state (key, value) VALUES (?, ?)
-ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, fmt.Sprintf("%d", value))
+ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, strconv.FormatInt(value, 10))
 	if err != nil {
 		return fmt.Errorf("sqlite: set cursor: %w", err)
 	}

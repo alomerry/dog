@@ -18,7 +18,6 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -64,9 +63,6 @@ type client struct {
 	buf         *buffer.Buffer
 	flushCancel context.CancelFunc
 	flushDone   chan struct{}
-
-	instrMu     sync.Mutex
-	instruments map[string]any
 }
 
 var global atomic.Pointer[client]
@@ -164,14 +160,13 @@ func Init(opts ...Option) error {
 	))
 
 	c := &client{
-		cfg:         cfg,
-		tracer:      tp.Tracer("github.com/alomerry/dog/sdk"),
-		meter:       mp.Meter("github.com/alomerry/dog/sdk"),
-		tp:          tp,
-		mp:          mp,
-		buf:         buf,
-		flushDone:   make(chan struct{}),
-		instruments: map[string]any{},
+		cfg:       cfg,
+		tracer:    tp.Tracer("github.com/alomerry/dog/sdk"),
+		meter:     mp.Meter("github.com/alomerry/dog/sdk"),
+		tp:        tp,
+		mp:        mp,
+		buf:       buf,
+		flushDone: make(chan struct{}),
 	}
 	flushCtx, cancel := context.WithCancel(context.Background())
 	c.flushCancel = cancel
@@ -220,11 +215,6 @@ func Shutdown(ctx context.Context) error {
 
 // current 返回当前全局 client；未初始化时返回 nil。
 func current() *client { return global.Load() }
-
-// isReservedKey 判断事件 kv 的 key 是否与系统属性冲突。
-func isReservedKey(k string) bool {
-	return strings.HasPrefix(k, "dog.") || strings.HasPrefix(k, "otel.")
-}
 
 func (c *config) otlpTracePath() string {
 	base := strings.TrimSuffix(c.endpoint, "/")

@@ -2,7 +2,6 @@ package dog
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"time"
@@ -100,8 +99,4 @@ func defaultBufferDir() string {
 		return filepath.Join(os.TempDir(), "dog", "buffer")
 	}
 	return filepath.Join(home, ".dog", "buffer")
-}
-
-func (c *config) String() string {
-	return fmt.Sprintf("dog.config{app=%s endpoint=%s env=%s}", c.appName, c.endpoint, c.env)
 }
