@@ -4,9 +4,13 @@
 *.exe
 *.test
 *.out
+dog
 
 # Local data (SQLite, buffers)
 /data/
+
+# Workflow scratch space
+/.dev/
 
 # IDE
 .idea/
