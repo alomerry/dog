@@ -66,7 +66,7 @@ func (s *sqliteStore) TxnReport(ctx context.Context, q model.ReportQuery) ([]mod
 	if err != nil {
 		return nil, err
 	}
-	where, args := reportFilter("ts", q, "txn_type")
+	where, args := reportFilter("ts", q, "txn_type", g)
 	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
 SELECT ts, app_name, txn_type, name, count, error_count, sum_us, min_us, max_us, buckets
 FROM %s WHERE %s ORDER BY ts, app_name, txn_type, name`, table, where), args...)
@@ -94,7 +94,7 @@ func (s *sqliteStore) ErrorReport(ctx context.Context, q model.ReportQuery) ([]m
 	if err != nil {
 		return nil, err
 	}
-	where, args := reportFilter("ts", q, "type")
+	where, args := reportFilter("ts", q, "type", g)
 	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
 SELECT ts, app_name, category, type, name, count, sample
 FROM %s WHERE %s ORDER BY ts, app_name, category, type, name`, table, where), args...)
@@ -116,10 +116,16 @@ FROM %s WHERE %s ORDER BY ts, app_name, category, type, name`, table, where), ar
 
 // reportFilter 组装报表查询条件。报表表 ts 列单位为 Unix 秒，
 // 查询入参为 Unix 微秒，此处做一次换算（floor 到秒）。
+// hour 粒度下 from 再 floor 到整点：小时桶 ts 为整点，from 落在小时中间时
+// 必须包含该小时桶（否则默认 from=now-1h 在整点前几分钟会丢上一小时行）。
 // typeCol 区分两张报表的 type 列名：txn_report 为 txn_type，error_report 为 type。
-func reportFilter(tsCol string, q model.ReportQuery, typeCol string) (string, []any) {
+func reportFilter(tsCol string, q model.ReportQuery, typeCol string, g store.Granularity) (string, []any) {
+	fromSec := q.FromUS / 1_000_000
+	if g == store.GranularityHour {
+		fromSec -= fromSec % 3600
+	}
 	where := tsCol + " >= ? AND " + tsCol + " < ?"
-	args := []any{q.FromUS / 1_000_000, q.ToUS / 1_000_000}
+	args := []any{fromSec, q.ToUS / 1_000_000}
 	if q.App != "" {
 		where += " AND app_name = ?"
 		args = append(args, q.App)

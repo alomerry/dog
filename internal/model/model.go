@@ -2,6 +2,8 @@
 // OTLP 上报经 ingest 解码为这里的结构，再经 Store 落库与聚合。
 package model
 
+import "math"
+
 // Span 是规范化后的 span 记录（一个 Transaction 对应一条）。
 type Span struct {
 	TraceID      string `json:"traceId"`
@@ -129,7 +131,9 @@ func percentileMS(buckets []int64, p float64) float64 {
 	if total == 0 {
 		return 0
 	}
-	target := int64(p * float64(total))
+	// 向上取整，且至少为 1：total*p 常 < 1（小样本），直接截断会得 0，
+	// 导致 cum >= 0 永远命中第一个桶、分位线退化到最小桶。
+	target := max(int64(math.Ceil(p*float64(total))), 1)
 	var cum int64
 	for i, c := range buckets {
 		cum += c

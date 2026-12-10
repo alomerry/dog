@@ -21,6 +21,16 @@
 - **查询 API 500 固定文案（P2-9）**：详情进服务端日志；408/429 进缓冲（P3-1）；
   transport 落盘失败关闭响应体（P3-2）；超 32MB 返回 413（P3-3）；
   transaction.Complete 并发安全（P3-7）
+- **int64 指标值丢失**：`numberPoint` 按 OTLP `NumberDataPoint` 的 oneof 取值，
+  `AsInt`（如 `LogMetricForCount` 计数器）不再恒为 0，`AsDouble` 语义不变
+- **sum/gauge 的 rollup 恒 0**：number point 的 `sum` 列改存 NULL 回退到 `value`，
+  histogram 仍保留 `sum`；`SUM(COALESCE(sum, value))` 不再被 0 覆盖
+- **p95/p99 小样本退化**：percentile target 改为 `max(ceil(p*total), 1)`，
+  单样本 60ms 不再命中第一个桶（原 p95=5）；补单样本与小分布回归单测
+- **小时报表默认窗口丢上一小时行**：默认 `from=now-1h`、hour 行 ts 为整点时，
+  整点前几分钟上一小时行被过滤；hour 查询 from floor 到整点
+- **无值 number point 丢弃**：畸形上报（值 oneof 缺失）不再入库计数；
+  补 AsDouble 分支与同分钟多点 rollup 回归测试
 
 ### Changed
 

@@ -194,10 +194,14 @@ helm install dog deploy/helm/dog   # Deployment + Service + PVC
   - ingest 无上报幂等去重（P3-14）：OTLP 请求重发（缓冲补传重试等合法场景）可能在原始表产生少量重复行，进而轻微抬高聚合计数；
   - 原始表保留 AUTOINCREMENT、报表表未用 WITHOUT ROWID（P3-15）：当前规模收益有限，暂不做微优化；
   - 报表查询窗口按秒 floor（P3-16）：from/to 未对齐分钟时，首尾分钟为部分数据行；
+    hour 粒度会把 from floor 到整点，以包含 from 所在小时桶；
   - 迟到数据边界（P3-17）：SDK 缓冲最长 3 天，补传数据若早于已推进的聚合游标（全新库仅回溯 6h），不会进入报表（原始数据仍可按 traceId 查询）；
   - 报错大盘 total 为 span 类错误与 event 类错误相加（P3-18）：同一错误同时命中错误事务与错误事件时会计两次；
   - trace 树 parent 成环的异常 span 不可达 roots、等效丢弃（P3-19），不做环检测；
-  - ingest 解码峰值内存约为请求体 3 倍（P3-21）：protobuf 原文 + 解码结构 + 归一化结构，32MB 上限内可控。
+  - ingest 解码峰值内存约为请求体 3 倍（P3-21）：protobuf 原文 + 解码结构 + 归一化结构，32MB 上限内可控；
+  - 指标数值统一以 float64/REAL 存储（P3-22）：>2^53 的 int64 计数会丢精度；当前 SDK 分钟增量远低于该量级；
+  - OTLP metrics 按 delta temporality 聚合（P3-23）：cumulative 第三方 exporter 同分钟多次快照会被累加，接入前需切 delta；
+  - histogram 缺省 sum/min/max 时 rollup 以 0 占位（P3-24），无法区分“未知”与“0”。
 
 ## 开发
 

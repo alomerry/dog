@@ -207,12 +207,20 @@ func metricsToPoints(req *metriccolpb.ExportMetricsServiceRequest) []model.Metri
 			for _, m := range sm.GetMetrics() {
 				if g := m.GetGauge(); g != nil {
 					for _, dp := range g.GetDataPoints() {
-						out = append(out, numberPoint(app, m.GetName(), "gauge", dp))
+						p := numberPoint(app, m.GetName(), "gauge", dp)
+						if !p.HasValue {
+							continue // 畸形上报（无值 oneof）不落库、不计数
+						}
+						out = append(out, p)
 					}
 				}
 				if sum := m.GetSum(); sum != nil {
 					for _, dp := range sum.GetDataPoints() {
-						out = append(out, numberPoint(app, m.GetName(), "sum", dp))
+						p := numberPoint(app, m.GetName(), "sum", dp)
+						if !p.HasValue {
+							continue
+						}
+						out = append(out, p)
 					}
 				}
 				if hist := m.GetHistogram(); hist != nil {
@@ -243,15 +251,22 @@ func metricsToPoints(req *metriccolpb.ExportMetricsServiceRequest) []model.Metri
 }
 
 func numberPoint(app, name, kind string, dp *metricpb.NumberDataPoint) model.MetricPoint {
-	return model.MetricPoint{
-		AppName:  app,
-		Name:     name,
-		Kind:     kind,
-		TSUS:     nanoToUS(dp.GetTimeUnixNano()),
-		Value:    dp.GetAsDouble(),
-		HasValue: true,
-		Attrs:    attrsToJSON(dp.GetAttributes()),
+	p := model.MetricPoint{
+		AppName: app,
+		Name:    name,
+		Kind:    kind,
+		TSUS:    nanoToUS(dp.GetTimeUnixNano()),
+		Attrs:   attrsToJSON(dp.GetAttributes()),
 	}
+	// 按 oneof 取值：Int64 计数器（如 SDK LogMetricForCount）走 AsInt，
+	// 双精度计数器走 AsDouble；两者都缺失时标记为无值，由调用方丢弃。
+	switch v := dp.GetValue().(type) {
+	case *metricpb.NumberDataPoint_AsInt:
+		p.Value, p.HasValue = float64(v.AsInt), true
+	case *metricpb.NumberDataPoint_AsDouble:
+		p.Value, p.HasValue = v.AsDouble, true
+	}
+	return p
 }
 
 // resourceInfo 提取 app/env/host。

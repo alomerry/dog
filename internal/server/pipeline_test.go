@@ -31,6 +31,12 @@ import (
 
 var quietLog = slog.New(slog.NewTextHandler(io.Discard, nil))
 
+// metricQueryResp 是 /api/v1/metrics 的响应（rollup + 可选原始点）。
+type metricQueryResp struct {
+	Rollup []model.MetricRollupRow `json:"rollup"`
+	Points []model.MetricPoint     `json:"points"`
+}
+
 func TestIngestAggQueryPipeline(t *testing.T) {
 	st, err := sqlite.Open(sqlite.Options{DBPath: filepath.Join(t.TempDir(), "dog.db")})
 	if err != nil {
@@ -42,7 +48,7 @@ func TestIngestAggQueryPipeline(t *testing.T) {
 	defer ts.Close()
 
 	// 构造数据：3 分钟前的已完成分钟窗口，一次 HTTP 事务（OK + Cache 事件）
-	// 与一次 RPC 事务（ERROR），外加 histogram / sum / gauge 指标。
+	// 与一次 RPC 事务（ERROR），外加 histogram / sum 指标。
 	startUS := time.Now().Add(-3 * time.Minute).UnixMicro()
 	traceID := "0af7651916cd43dd8448eb211c80319c"
 	rootID := "b7ad6b7169203331"
@@ -114,6 +120,22 @@ func TestIngestAggQueryPipeline(t *testing.T) {
 								TimeUnixNano: uint64(startUS * 1000),
 								Value:        &metricpb.NumberDataPoint_AsInt{AsInt: 7},
 							}},
+						}},
+					},
+					{
+						// 同分钟两个 AsDouble 点，覆盖 AsDouble 分支与多点累加。
+						Name: "demo.amount",
+						Data: &metricpb.Metric_Sum{Sum: &metricpb.Sum{
+							DataPoints: []*metricpb.NumberDataPoint{
+								{
+									TimeUnixNano: uint64(startUS * 1000),
+									Value:        &metricpb.NumberDataPoint_AsDouble{AsDouble: 7},
+								},
+								{
+									TimeUnixNano: uint64((startUS + 1000) * 1000),
+									Value:        &metricpb.NumberDataPoint_AsDouble{AsDouble: 8},
+								},
+							},
 						}},
 					},
 				},
@@ -200,6 +222,7 @@ func TestIngestAggQueryPipeline(t *testing.T) {
 	var hourResp struct {
 		Rows []model.TxnReportRow `json:"rows"`
 	}
+	// 默认窗口冒烟；hour from floor 的确定性守卫见 internal/store/sqlite/query_test.go。
 	getJSON(t, ts, "/api/v1/transactions?app=demo-web&granularity=hour", &hourResp)
 	if len(hourResp.Rows) != 2 {
 		t.Errorf("hour rows = %d, want 2", len(hourResp.Rows))
@@ -229,10 +252,7 @@ func TestIngestAggQueryPipeline(t *testing.T) {
 	}
 
 	// --- Metric 查询 ---
-	var metricResp struct {
-		Rollup []model.MetricRollupRow `json:"rollup"`
-		Points []model.MetricPoint     `json:"points"`
-	}
+	var metricResp metricQueryResp
 	getJSON(t, ts, "/api/v1/metrics?app=demo-web&name=demo.cost&raw=true", &metricResp)
 	if len(metricResp.Rollup) != 1 {
 		t.Fatalf("rollup = %+v, want 1 row", metricResp.Rollup)
@@ -243,6 +263,31 @@ func TestIngestAggQueryPipeline(t *testing.T) {
 	}
 	if len(metricResp.Points) != 1 {
 		t.Errorf("raw points = %d, want 1", len(metricResp.Points))
+	}
+
+	// int64 指标的原始值不能丢成 0，且 number point 的 rollup sum 要回退到 value。
+	var countResp metricQueryResp
+	getJSON(t, ts, "/api/v1/metrics?app=demo-web&name=demo.count&raw=true", &countResp)
+	if len(countResp.Points) != 1 || countResp.Points[0].Value != 7 {
+		t.Fatalf("count raw points = %+v, want 1 point value=7", countResp.Points)
+	}
+	if len(countResp.Rollup) != 1 {
+		t.Fatalf("count rollup = %+v, want 1 row", countResp.Rollup)
+	}
+	if c := countResp.Rollup[0]; c.Count != 1 || c.Sum != 7 || c.Avg != 7 || c.Min != 7 || c.Max != 7 {
+		t.Errorf("count rollup = %+v, want count=1 sum=7 avg=7 min=7 max=7", c)
+	}
+
+	var amountResp metricQueryResp
+	getJSON(t, ts, "/api/v1/metrics?app=demo-web&name=demo.amount&raw=true", &amountResp)
+	if len(amountResp.Points) != 2 || amountResp.Points[0].Value != 7 || amountResp.Points[1].Value != 8 {
+		t.Fatalf("amount raw points = %+v, want 2 points 7/8", amountResp.Points)
+	}
+	if len(amountResp.Rollup) != 1 {
+		t.Fatalf("amount rollup = %+v, want 1 row", amountResp.Rollup)
+	}
+	if a := amountResp.Rollup[0]; a.Count != 2 || a.Sum != 15 || a.Avg != 7.5 || a.Min != 7 || a.Max != 8 {
+		t.Errorf("amount rollup = %+v, want count=2 sum=15 avg=7.5 min=7 max=8", a)
 	}
 }
 

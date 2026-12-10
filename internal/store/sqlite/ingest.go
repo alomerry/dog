@@ -84,7 +84,9 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 		if p.HasCount {
 			count = sql.NullInt64{Int64: p.Count, Valid: true}
 		}
-		sum := nullableFloat(p.Sum, p.HasValue || p.HasCount)
+		// number point（gauge/sum）不写 sum，保持 NULL，让 rollup 回退到 value；
+		// histogram 只有 HasCount 才写 sum。
+		sum := nullableFloat(p.Sum, p.HasCount)
 		min := nullableFloat(p.Min, p.HasMin)
 		max := nullableFloat(p.Max, p.HasMax)
 		if _, err := stmt.ExecContext(ctx,
